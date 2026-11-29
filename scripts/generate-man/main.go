@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/git-pkgs/git-pkgs/cmd"
@@ -16,11 +17,22 @@ func main() {
 		log.Fatal(err)
 	}
 
-	now := time.Now()
+	epoch := os.Getenv("SOURCE_DATE_EPOCH")
+	var buildDate time.Time
+	if epoch == "" {
+		buildDate = time.Now().UTC()
+	} else {
+		seconds, err := strconv.ParseInt(epoch, 10, 64)
+		if err != nil {
+			log.Fatalf("invalid SOURCE_DATE_EPOCH: %v", err)
+		}
+		buildDate = time.Unix(seconds, 0).UTC()
+	}
+
 	header := &doc.GenManHeader{
 		Title:   "GIT-PKGS",
 		Section: "1",
-		Date:    &now,
+		Date:    &buildDate,
 		Source:  "git-pkgs",
 		Manual:  "Git Pkgs Manual",
 	}
