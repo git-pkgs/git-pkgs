@@ -5,7 +5,7 @@ project_name: git-pkgs
 before:
   hooks:
     - go mod tidy
-    - go run scripts/generate-man/main.go
+    - env SOURCE_DATE_EPOCH={{ .CommitTimestamp }} go run scripts/generate-man/main.go
     - go run scripts/generate-docs/main.go
 
 builds:
