@@ -30,7 +30,6 @@ func main() {
 	}
 
 	header := &doc.GenManHeader{
-		Title:   "GIT-PKGS",
 		Section: "1",
 		Date:    &buildDate,
 		Source:  "git-pkgs",
