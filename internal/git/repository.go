@@ -1,6 +1,7 @@
 package git
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -71,8 +72,14 @@ func OpenRepository(path string) (*Repository, error) {
 			cache.NewObjectLRUDefault(),
 			filesystem.Options{AlternatesFS: osfs.New(root)},
 		)
-		if reopened, rerr := git.Open(s, wt.Filesystem); rerr == nil {
+		reopened, rerr := git.Open(s, wt.Filesystem)
+		switch {
+		case rerr == nil:
 			repo = reopened
+		case isUnsupportedFormat(rerr):
+			// In a linked worktree only the common dir has the config, so
+			// this is the first open that checks extensions.
+			return nil, fmt.Errorf("opening repository: %w", rerr)
 		}
 	}
 
@@ -81,6 +88,12 @@ func OpenRepository(path string) (*Repository, error) {
 		gitDir:  gitDir,
 		workDir: workDir,
 	}, nil
+}
+
+func isUnsupportedFormat(err error) bool {
+	return errors.Is(err, git.ErrUnknownExtension) ||
+		errors.Is(err, git.ErrUnsupportedExtensionRepositoryFormatVersion) ||
+		errors.Is(err, git.ErrUnsupportedRepositoryFormatVersion)
 }
 
 func (r *Repository) DatabasePath() string {
