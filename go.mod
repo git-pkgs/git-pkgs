@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/git-pkgs/archives v0.11.0
 	github.com/git-pkgs/artifacts v0.2.1
-	github.com/git-pkgs/changelog v0.2.1
+	github.com/git-pkgs/changelog v0.3.0
 	github.com/git-pkgs/enrichment v0.7.5
 	github.com/git-pkgs/gitignore v1.3.0
 	github.com/git-pkgs/integrity v0.2.0
