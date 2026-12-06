@@ -299,3 +299,32 @@ func (v *vulnsScanTransport) RoundTrip(req *http.Request) (*http.Response, error
 	}
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(body))), Request: req}, nil
 }
+
+func TestVulnsScanWarnsOnUnparseableAffectedRange(t *testing.T) {
+	setupVulnsScan(t)
+	db, err := database.Open(filepath.Join(".git", "pkgs.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := database.Vulnerability{ID: "SCAN-badrange", Severity: "high", Summary: "Unparseable range", FetchedAt: time.Now().Format(time.RFC3339)}
+	if err := db.InsertVulnerability(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertVulnerabilityPackage(database.VulnerabilityPackage{
+		VulnerabilityID: v.ID, Ecosystem: "npm", PackageName: "lodash", AffectedVersions: "vers:npm",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	stdout, stderr, err := runCmd(t, "vulns", "scan", "--no-sync")
+	if err != nil {
+		t.Fatalf("vulns scan: %v", err)
+	}
+	if !strings.Contains(stdout, "SCAN-badrange") {
+		t.Errorf("advisory with an unparseable range was not reported:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "could not parse affected versions of SCAN-badrange for npm/lodash") {
+		t.Errorf("stderr = %q, want a parse warning", stderr)
+	}
+}

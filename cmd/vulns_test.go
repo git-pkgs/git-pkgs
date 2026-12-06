@@ -495,7 +495,7 @@ func TestGetVulnsAtCommitAppliesEcosystemConfig(t *testing.T) {
 		t.Fatalf("InsertVulnerabilityPackage: %v", err)
 	}
 
-	unfiltered, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", config.NewEcosystemFilter(nil, nil))
+	unfiltered, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", config.NewEcosystemFilter(nil, nil), nil)
 	if err != nil {
 		t.Fatalf("getVulnsAtCommit without filter: %v", err)
 	}
@@ -504,7 +504,7 @@ func TestGetVulnsAtCommitAppliesEcosystemConfig(t *testing.T) {
 	}
 
 	filter := config.NewEcosystemFilter(nil, []string{"npm"})
-	results, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", filter)
+	results, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", filter, nil)
 	if err != nil {
 		t.Fatalf("getVulnsAtCommit: %v", err)
 	}

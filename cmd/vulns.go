@@ -757,7 +757,7 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 		reportSkippedOSVDependencies(cmd.ErrOrStderr(), skipped)
 	} else {
 		// Cached mode - use stored vulnerability data
-		vulnResults, err = scanCached(db, lockfileDeps, allSeverities)
+		vulnResults, err = scanCached(db, lockfileDeps, allSeverities, newRangeWarner(cmd.ErrOrStderr()))
 		if err != nil {
 			return err
 		}
@@ -873,7 +873,30 @@ func scanLiveWithSource(source vulns.Source, deps []database.Dependency, minSeve
 	return vulnResults, skipped, nil
 }
 
-func scanCached(db *database.DB, deps []database.Dependency, minSeverity int) ([]VulnResult, error) {
+// rangeWarner reports stored affected ranges that fail to parse, once per
+// advisory and package. A nil *rangeWarner reports nothing.
+type rangeWarner struct {
+	w    io.Writer
+	seen map[string]bool
+}
+
+func newRangeWarner(w io.Writer) *rangeWarner {
+	return &rangeWarner{w: w, seen: make(map[string]bool)}
+}
+
+func (rw *rangeWarner) warn(vulnID, pkg string, err error) {
+	if rw == nil {
+		return
+	}
+	key := vulnID + "\x00" + pkg
+	if rw.seen[key] {
+		return
+	}
+	rw.seen[key] = true
+	_, _ = fmt.Fprintf(rw.w, "Warning: could not parse affected versions of %s for %s (%v); reporting it for every version.\n", vulnID, pkg, err)
+}
+
+func scanCached(db *database.DB, deps []database.Dependency, minSeverity int, rw *rangeWarner) ([]VulnResult, error) {
 
 	var vulnResults []VulnResult
 
@@ -914,10 +937,14 @@ func scanCached(db *database.DB, deps []database.Dependency, minSeverity int) ([
 				}
 			}
 
-			// Parse the affected version range for matching
+			// Without a usable range every version is reported as affected.
 			var affectedRange *vers.Range
 			if vp != nil && vp.AffectedVersions != "" {
-				affectedRange, _ = vers.Parse(vp.AffectedVersions)
+				affectedRange, err = vers.Parse(vp.AffectedVersions)
+				if err != nil {
+					affectedRange = nil
+					rw.warn(v.ID, key.ecosystem+"/"+key.name, err)
+				}
 			}
 
 			// Check each dep version against the affected range
@@ -1347,6 +1374,7 @@ func runVulnsDiff(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	var fromVulns, toVulns []VulnResult
 	if len(args) == 0 {
 		toRef = branch.LastAnalyzedSHA
@@ -1361,18 +1389,18 @@ func runVulnsDiff(cmd *cobra.Command, args []string) error {
 		if _, err := db.GetCommitPosition(fromRef, branch.ID); err != nil {
 			return fmt.Errorf("getting indexed parent for branch %q: %w", branch.Name, err)
 		}
-		fromVulns, err = getVulnsAtCommit(db, branch.ID, fromRef, ecosystem, ecosystemFilter)
+		fromVulns, err = getVulnsAtCommit(db, branch.ID, fromRef, ecosystem, ecosystemFilter, rw)
 	} else {
-		fromVulns, err = getVulnsAtRef(repo, db, branch.ID, fromRef, ecosystem, ecosystemFilter)
+		fromVulns, err = getVulnsAtRef(repo, db, branch.ID, fromRef, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulns at %s: %w", fromRef, err)
 	}
 
 	if len(args) == 0 {
-		toVulns, err = getVulnsAtCommit(db, branch.ID, toRef, ecosystem, ecosystemFilter)
+		toVulns, err = getVulnsAtCommit(db, branch.ID, toRef, ecosystem, ecosystemFilter, rw)
 	} else {
-		toVulns, err = getVulnsAtRef(repo, db, branch.ID, toRef, ecosystem, ecosystemFilter)
+		toVulns, err = getVulnsAtRef(repo, db, branch.ID, toRef, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulns at %s: %w", toRef, err)
@@ -1452,13 +1480,14 @@ func getVulnsAtRef(
 	branchID int64,
 	ref, ecosystem string,
 	filter config.EcosystemFilter,
+	rw *rangeWarner,
 ) ([]VulnResult, error) {
 	sha, err := resolveVulnsRef(repo, ref)
 	if err != nil {
 		return nil, err
 	}
 
-	return getVulnsAtCommit(db, branchID, sha, ecosystem, filter)
+	return getVulnsAtCommit(db, branchID, sha, ecosystem, filter, rw)
 }
 
 func resolveVulnsRef(repo *git.Repository, ref string) (string, error) {
@@ -1475,6 +1504,7 @@ func getVulnsAtCommit(
 	branchID int64,
 	sha, ecosystem string,
 	filter config.EcosystemFilter,
+	rw *rangeWarner,
 ) ([]VulnResult, error) {
 	deps, err := db.GetDependenciesAtRef(sha, branchID)
 	if err != nil {
@@ -1496,12 +1526,12 @@ func getVulnsAtCommit(
 	}
 
 	// Use cached vulnerability data from the database
-	return scanCached(db, lockfileDeps, allSeverities)
+	return scanCached(db, lockfileDeps, allSeverities, rw)
 }
 
 // getAllTimeVulns gets all vulnerabilities that have ever affected the codebase
 // by scanning commit history and collecting any vulnerability that was present.
-func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter config.EcosystemFilter) ([]VulnResult, error) {
+func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter config.EcosystemFilter, rw *rangeWarner) ([]VulnResult, error) {
 	// Get recent commits with changes
 	const allTimeVulnsLimit = 100
 	commits, err := db.GetCommitsWithChanges(database.LogOptions{
@@ -1517,7 +1547,7 @@ func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter c
 	seen := make(map[string]VulnResult) // key: vulnID:package:version
 
 	for _, c := range commits {
-		vulns, err := getVulnsAtCommit(db, branchID, c.SHA, ecosystem, filter)
+		vulns, err := getVulnsAtCommit(db, branchID, c.SHA, ecosystem, filter, rw)
 		if err != nil {
 			continue
 		}
@@ -1595,11 +1625,12 @@ func runVulnsBlame(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get vulnerabilities
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	var vulns []VulnResult
 	if allTime {
-		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter)
+		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter, rw)
 	} else {
-		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter)
+		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulnerabilities: %w", err)
@@ -1805,9 +1836,10 @@ func runVulnsLog(cmd *cobra.Command, args []string) error {
 	var entries []VulnLogEntry
 	var prevVulns []VulnResult
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	for i, c := range commits {
 		// Get vulns at this commit
-		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter)
+		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter, rw)
 		if err != nil {
 			continue
 		}
@@ -2117,14 +2149,15 @@ func runVulnsExposure(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	var vulns []VulnResult
 	if allTime {
 		// Get all historical vulnerabilities by scanning commit history
-		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter)
+		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter, rw)
 	} else if ref == "" {
-		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter)
+		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter, rw)
 	} else {
-		vulns, err = getVulnsAtRef(repo, db, branch.ID, ref, ecosystem, ecosystemFilter)
+		vulns, err = getVulnsAtRef(repo, db, branch.ID, ref, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulnerabilities: %w", err)
@@ -2377,8 +2410,9 @@ func runVulnsPraise(cmd *cobra.Command, args []string) error {
 	var entries []VulnPraiseEntry
 	var prevVulns []VulnResult
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	for i, c := range commits {
-		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter)
+		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter, rw)
 		if err != nil {
 			continue
 		}
