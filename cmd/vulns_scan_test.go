@@ -324,7 +324,7 @@ func TestVulnsScanWarnsOnUnparseableAffectedRange(t *testing.T) {
 	if !strings.Contains(stdout, "SCAN-badrange") {
 		t.Errorf("advisory with an unparseable range was not reported:\n%s", stdout)
 	}
-	if !strings.Contains(stderr, "could not parse affected versions of SCAN-badrange for lodash") {
+	if !strings.Contains(stderr, "could not parse affected versions of SCAN-badrange for npm/lodash") {
 		t.Errorf("stderr = %q, want a parse warning", stderr)
 	}
 }

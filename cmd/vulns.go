@@ -943,7 +943,7 @@ func scanCached(db *database.DB, deps []database.Dependency, minSeverity int, rw
 				affectedRange, err = vers.Parse(vp.AffectedVersions)
 				if err != nil {
 					affectedRange = nil
-					rw.warn(v.ID, key.name, err)
+					rw.warn(v.ID, key.ecosystem+"/"+key.name, err)
 				}
 			}
 
