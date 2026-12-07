@@ -35,12 +35,17 @@ The SBOM includes all dependencies and optionally enriched license information.`
 	sbomCmd.Flags().String("name", "", "Project name (default: git directory name)")
 	sbomCmd.Flags().String("version", "", "Project version")
 	sbomCmd.Flags().Bool("skip-enrichment", false, "Skip license and ancestry enrichment from ecosyste.ms")
+	addPURLFormatFlag(sbomCmd)
 	parent.AddCommand(sbomCmd)
 }
 
 func runSBOM(cmd *cobra.Command, args []string) error {
 	sbomType, _ := cmd.Flags().GetString("type")
 	format, err := getFormatFlag(cmd, formatJSON, formatXML)
+	if err != nil {
+		return err
+	}
+	minimalPURLs, err := useMinimalPURLs(cmd)
 	if err != nil {
 		return err
 	}
@@ -112,6 +117,22 @@ func runSBOM(cmd *cobra.Command, args []string) error {
 		projectLicenses,
 		out != sbom.FormatSPDXJSON,
 	)
+	if minimalPURLs {
+		for i := range doc.Packages {
+			pkg := &doc.Packages[i]
+			if out != sbom.FormatSPDXJSON && pkg.ID == "" {
+				// CycloneDX falls back to the PURL as bom-ref. Retain
+				// the full value so versions keep distinct references.
+				pkg.ID = pkg.PURL()
+			}
+			for j := range pkg.ExternalRefs {
+				ref := &pkg.ExternalRefs[j]
+				if ref.Type == "purl" {
+					ref.Locator = minimalPURL(ref.Locator)
+				}
+			}
+		}
+	}
 	return sbom.Encode(cmd.OutOrStdout(), doc, out)
 }
 

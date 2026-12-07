@@ -26,6 +26,7 @@ Defaults to HEAD if no commit is specified.`,
 	listCmd.Flags().StringP("manifest", "m", "", "Filter by manifest path")
 	listCmd.Flags().StringP("type", "t", "", "Filter by dependency type (runtime, development, etc.)")
 	listCmd.Flags().StringP("format", "f", "text", "Output format: text, json")
+	addPURLFormatFlag(listCmd)
 	parent.AddCommand(listCmd)
 }
 
@@ -38,6 +39,13 @@ func runList(cmd *cobra.Command, args []string) error {
 	format, err := getFormatFlag(cmd, formatText, formatJSON)
 	if err != nil {
 		return err
+	}
+	minimalPURLs, err := useMinimalPURLs(cmd)
+	if err != nil {
+		return err
+	}
+	if minimalPURLs && format != formatJSON {
+		return fmt.Errorf("--purl=minimal requires --format=json")
 	}
 
 	repo, err := git.OpenRepository(".")
@@ -59,6 +67,11 @@ func runList(cmd *cobra.Command, args []string) error {
 	// Output
 	switch format {
 	case formatJSON:
+		if minimalPURLs {
+			for i := range deps {
+				deps[i].PURL = minimalPURL(deps[i].PURL)
+			}
+		}
 		return outputListJSON(cmd, deps)
 	default:
 		outputListText(cmd, deps)
