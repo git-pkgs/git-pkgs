@@ -226,6 +226,9 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 			line = fmt.Sprintf("%s %s", date, capitalize(g.ChangeType))
 		}
 
+		if g.ChangeType == changeTypeModified && g.Source != g.PreviousSource {
+			line += fmt.Sprintf(" [%s -> %s]", g.PreviousSource, g.Source)
+		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 
 		// Show package name if showing all packages or multiple match

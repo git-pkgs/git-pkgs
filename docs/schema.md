@@ -107,6 +107,8 @@ Records each dependency addition, modification, or removal.
 | change_type | text | "added", "modified", or "removed" |
 | requirement | text | Version constraint after change |
 | previous_requirement | text | Version constraint before change (for modifications) |
+| source | text | JSON declaration of the dependency source, or NULL when unspecified |
+| previous_source | text | Previous source declaration for modifications, or NULL |
 | dependency_type | text | "runtime", "development", etc. |
 | created_at | datetime | |
 | updated_at | datetime | |
@@ -126,6 +128,7 @@ Stores the complete dependency state at intervals. Enables fast queries for "wha
 | ecosystem | text | Package ecosystem |
 | purl | text | Package URL |
 | requirement | text | Version constraint |
+| source | text | JSON source declaration (kind, value, and any branch, tag, ref, or relative path), or NULL |
 | dependency_type | text | "runtime", "development", etc. |
 | integrity | text | SHA256/SHA512 hash from lockfile |
 | created_at | datetime | |

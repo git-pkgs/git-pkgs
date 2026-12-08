@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"fmt"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"io"
 	"os"
 	"os/exec"
@@ -32,9 +33,11 @@ type Change struct {
 	Kind                   string
 	Name                   string
 	PURL                   string
+	Source                 depsource.Source
 	ChangeType             string // "added", "modified", "removed"
 	Requirement            string
 	PreviousRequirement    string
+	PreviousSource         depsource.Source
 	DependencyType         string
 	PreviousDependencyType string
 	Integrity              string
@@ -46,6 +49,7 @@ type SnapshotEntry struct {
 	ManifestEcosystem string // the ecosystem of the file that declares it
 	Kind              string
 	PURL              string
+	Source            depsource.Source
 	Requirement       string
 	DependencyType    string
 	Integrity         string
@@ -346,6 +350,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				Kind:              string(deps.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				ChangeType:        "added",
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
@@ -360,6 +365,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				ManifestEcosystem: deps.Ecosystem,
 				Kind:              string(deps.Kind),
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -440,9 +446,13 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 
 			// Check if this exact name+version existed before
 			if beforeByNameVersion[nameVersion] {
-				// Same name+version exists, check if scope changed
+				// A declaration can change without a version change (scope, URL, branch, etc.).
 				for _, before := range beforeVersions[dep.Name] {
-					if before.Version == dep.Version && before.Scope != dep.Scope {
+					if before.Version == dep.Version && (before.Scope != dep.Scope || before.Source != dep.Source) {
+						var oldScope string
+						if before.Scope != dep.Scope {
+							oldScope = string(before.Scope)
+						}
 						result.Changes = append(result.Changes, Change{
 							ManifestPath:           path,
 							Ecosystem:              cmp.Or(dep.Ecosystem, afterDeps.Ecosystem),
@@ -450,10 +460,12 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 							Kind:                   string(afterDeps.Kind),
 							Name:                   dep.Name,
 							PURL:                   dep.PURL,
+							Source:                 depsource.From(dep.Source),
 							ChangeType:             "modified",
 							Requirement:            dep.Version,
 							DependencyType:         string(dep.Scope),
-							PreviousDependencyType: string(before.Scope),
+							PreviousDependencyType: oldScope,
+							PreviousSource:         depsource.From(before.Source),
 							Integrity:              integrity,
 							Direct:                 dep.Direct,
 						})
@@ -462,14 +474,14 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				}
 			} else if versions, exists := beforeVersions[dep.Name]; exists {
 				// Same name but different version - find which old version was replaced
-				var previousVersion string
+				var replaced *manifests.Dependency
 				for _, before := range versions {
 					if !afterByNameVersion[dep.Name+"\x00"+before.Version] {
-						previousVersion = before.Version
+						replaced = &before
 						break
 					}
 				}
-				if previousVersion == "" {
+				if replaced == nil {
 					// All old versions still exist, this is a newly added version
 					result.Changes = append(result.Changes, Change{
 						ManifestPath:      path,
@@ -478,6 +490,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 						Kind:              string(afterDeps.Kind),
 						Name:              dep.Name,
 						PURL:              dep.PURL,
+						Source:            depsource.From(dep.Source),
 						ChangeType:        "added",
 						Requirement:       dep.Version,
 						DependencyType:    string(dep.Scope),
@@ -492,9 +505,11 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 						Kind:                string(afterDeps.Kind),
 						Name:                dep.Name,
 						PURL:                dep.PURL,
+						Source:              depsource.From(dep.Source),
 						ChangeType:          "modified",
 						Requirement:         dep.Version,
-						PreviousRequirement: previousVersion,
+						PreviousRequirement: replaced.Version,
+						PreviousSource:      depsource.From(replaced.Source),
 						DependencyType:      string(dep.Scope),
 						Integrity:           integrity,
 						Direct:              dep.Direct,
@@ -509,6 +524,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 					Kind:              string(afterDeps.Kind),
 					Name:              dep.Name,
 					PURL:              dep.PURL,
+					Source:            depsource.From(dep.Source),
 					ChangeType:        "added",
 					Requirement:       dep.Version,
 					DependencyType:    string(dep.Scope),
@@ -522,6 +538,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				ManifestEcosystem: afterDeps.Ecosystem,
 				Kind:              string(afterDeps.Kind),
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -550,6 +567,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 							Kind:              string(beforeDeps.Kind),
 							Name:              dep.Name,
 							PURL:              dep.PURL,
+							Source:            depsource.From(dep.Source),
 							ChangeType:        "removed",
 							Requirement:       dep.Version,
 							DependencyType:    string(dep.Scope),
@@ -588,6 +606,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				Kind:              string(deps.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				ChangeType:        "removed",
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
@@ -688,6 +707,7 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 				Kind:              string(result.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -881,6 +901,7 @@ func (a *Analyzer) DependenciesInWorkingDir(root string, includeSubmodules bool)
 				Kind:              string(result.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
