@@ -101,3 +101,27 @@ func TestGitSubmoduleBranchSource(t *testing.T) {
 		t.Fatalf("unexpected changes: %s", out)
 	}
 }
+
+func TestUnchangedDependencyDeclaredInTwoScopes(t *testing.T) {
+	dir := createTestRepo(t)
+	manifest := `[package]
+name = "tool"
+version = "0.1.0"
+
+[dependencies]
+shared = { git = "https://example.org/shared.git", version = "1" }
+
+[build-dependencies]
+shared = { git = "https://example.org/shared.git", version = "1" }
+`
+	addFileAndCommit(t, dir, "Cargo.toml", manifest, "Declare in two scopes")
+	addFileAndCommit(t, dir, "Cargo.toml", manifest+"\n# No dependency change\n", "Comment")
+	defer chdir(t, dir)()
+	out, _, err := runCmd(t, "show", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) != "[]" {
+		t.Fatalf("spurious modification: %s", out)
+	}
+}

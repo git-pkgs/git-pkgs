@@ -447,30 +447,27 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			// Check if this exact name+version existed before
 			if beforeByNameVersion[nameVersion] {
 				// A declaration can change without a version change (scope, URL, branch, etc.).
-				for _, before := range beforeVersions[dep.Name] {
-					if before.Version == dep.Version && (before.Scope != dep.Scope || before.Source != dep.Source) {
-						var oldScope string
-						if before.Scope != dep.Scope {
-							oldScope = string(before.Scope)
-						}
-						result.Changes = append(result.Changes, Change{
-							ManifestPath:           path,
-							Ecosystem:              cmp.Or(dep.Ecosystem, afterDeps.Ecosystem),
-							ManifestEcosystem:      afterDeps.Ecosystem,
-							Kind:                   string(afterDeps.Kind),
-							Name:                   dep.Name,
-							PURL:                   dep.PURL,
-							Source:                 depsource.From(dep.Source),
-							ChangeType:             "modified",
-							Requirement:            dep.Version,
-							DependencyType:         string(dep.Scope),
-							PreviousDependencyType: oldScope,
-							PreviousSource:         depsource.From(before.Source),
-							Integrity:              integrity,
-							Direct:                 dep.Direct,
-						})
-						break
+				if before := changedDeclaration(beforeVersions[dep.Name], dep); before != nil {
+					var oldScope string
+					if before.Scope != dep.Scope {
+						oldScope = string(before.Scope)
 					}
+					result.Changes = append(result.Changes, Change{
+						ManifestPath:           path,
+						Ecosystem:              cmp.Or(dep.Ecosystem, afterDeps.Ecosystem),
+						ManifestEcosystem:      afterDeps.Ecosystem,
+						Kind:                   string(afterDeps.Kind),
+						Name:                   dep.Name,
+						PURL:                   dep.PURL,
+						Source:                 depsource.From(dep.Source),
+						ChangeType:             "modified",
+						Requirement:            dep.Version,
+						DependencyType:         string(dep.Scope),
+						PreviousDependencyType: oldScope,
+						PreviousSource:         depsource.From(before.Source),
+						Integrity:              integrity,
+						Direct:                 dep.Direct,
+					})
 				}
 			} else if versions, exists := beforeVersions[dep.Name]; exists {
 				// Same name but different version - find which old version was replaced
@@ -638,6 +635,26 @@ func (r *Result) addManifestLicense(path string, parsed *manifests.ParseResult, 
 		LicenseFile:  parsed.LicenseFile,
 		Removed:      removed,
 	})
+}
+
+// changedDeclaration finds a prior declaration of this version to compare.
+// A package may be declared in multiple scopes: an exact match anywhere in
+// the old declarations means this one did not change.
+func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
+	var match *manifests.Dependency
+	for i := range versions {
+		old := &versions[i]
+		if old.Version != dep.Version {
+			continue
+		}
+		if old.Source == dep.Source && old.Scope == dep.Scope {
+			return nil
+		}
+		if match == nil || old.Source == dep.Source {
+			match = old
+		}
+	}
+	return match
 }
 
 func (a *Analyzer) parseManifestInTree(tree *object.Tree, path string) (*manifests.ParseResult, error) {
