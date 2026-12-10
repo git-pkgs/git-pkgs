@@ -12,7 +12,7 @@ require (
 	github.com/git-pkgs/licenses v0.10.0
 	github.com/git-pkgs/mailmap v0.1.1
 	github.com/git-pkgs/managers v0.14.0
-	github.com/git-pkgs/manifests v0.14.0
+	github.com/git-pkgs/manifests v0.15.0
 	github.com/git-pkgs/purl v0.3.0
 	github.com/git-pkgs/registries v0.15.0
 	github.com/git-pkgs/resolve v0.3.0
