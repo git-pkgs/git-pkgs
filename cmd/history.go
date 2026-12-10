@@ -227,7 +227,7 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 		}
 
 		if g.ChangeType == changeTypeModified && g.Source != g.PreviousSource {
-			line += fmt.Sprintf(" [%s -> %s]", g.PreviousSource, g.Source)
+			line += Sanitize(fmt.Sprintf(" [%s -> %s]", g.PreviousSource, g.Source))
 		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 

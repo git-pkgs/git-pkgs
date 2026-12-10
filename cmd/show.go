@@ -198,7 +198,7 @@ func outputShowText(cmd *cobra.Command, changes []database.Change) error {
 			}
 
 			if c.ChangeType == changeTypeModified && c.Source != c.PreviousSource {
-				line += fmt.Sprintf(" [%s -> %s]", c.PreviousSource, c.Source)
+				line += Sanitize(fmt.Sprintf(" [%s -> %s]", c.PreviousSource, c.Source))
 			}
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 		}

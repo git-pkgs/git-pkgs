@@ -11,11 +11,15 @@ import (
 
 func TestDependencySourceHistory(t *testing.T) {
 	dir := createTestRepo(t)
+
+	// Keep the original path in JSON and strip the nonprinting character in text.
+	const beforePath = "./one\u0085.ts"
+	const afterPath = "./two\u0085.ts"
 	imports := func(path, url string) string {
 		return fmt.Sprintf(`{"imports":{"ui":%q,"api":%q,"same":"./unchanged.ts"}}`, path, url)
 	}
-	addFileAndCommit(t, dir, "deno.json", imports("./one.ts", "https://example.org/v1.ts"), "Add imports")
-	addFileAndCommit(t, dir, "deno.json", imports("./two.ts", "https://example.org/v2.ts"), "Move imports")
+	addFileAndCommit(t, dir, "deno.json", imports(beforePath, "https://example.org/v1.ts"), "Add imports")
+	addFileAndCommit(t, dir, "deno.json", imports(afterPath, "https://example.org/v2.ts"), "Move imports")
 	defer chdir(t, dir)()
 	type row struct {
 		Name     string
@@ -46,7 +50,7 @@ func TestDependencySourceHistory(t *testing.T) {
 			t.Fatalf("want only the two source changes, got %+v", rows)
 		}
 		for name, want := range map[string]struct{ kind, before, after string }{
-			"ui":  {"path", "./one.ts", "./two.ts"},
+			"ui":  {"path", beforePath, afterPath},
 			"api": {"url", "https://example.org/v1.ts", "https://example.org/v2.ts"},
 		} {
 			r := rows[name]
@@ -62,13 +66,13 @@ func TestDependencySourceHistory(t *testing.T) {
 	checkChanges() // persisted history
 	stdout, _, err := runCmd(t, "show")
 	if err != nil || !strings.Contains(stdout, "path ./one.ts -> path ./two.ts") {
-		t.Fatalf("show: %q, %v", stdout, err)
+		t.Errorf("show: %q, %v", stdout, err)
 	}
 	stdout, _, err = runCmd(t, "history", "ui")
 	if err != nil || !strings.Contains(stdout, "path ./one.ts -> path ./two.ts") {
-		t.Fatalf("history: %q, %v", stdout, err)
+		t.Errorf("history: %q, %v", stdout, err)
 	}
-	for ref, want := range map[string]string{"HEAD^": "./one.ts", "HEAD": "./two.ts"} {
+	for ref, want := range map[string]string{"HEAD^": beforePath, "HEAD": afterPath} {
 		if got := read("list", "--commit", ref, "--format", "json")["ui"].Source.Value; got != want {
 			t.Errorf("%s: got %q, want %q", ref, got, want)
 		}
