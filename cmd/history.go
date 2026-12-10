@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"github.com/git-pkgs/git-pkgs/internal/git"
 	"github.com/spf13/cobra"
 )
@@ -128,17 +129,23 @@ type groupedEntry struct {
 }
 
 func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
-	// Group by (SHA, Name, ChangeType)
 	type groupKey struct {
-		SHA        string
-		Name       string
-		ChangeType string
+		SHA            string
+		Name           string
+		ChangeType     string
+		PreviousSource depsource.Source
+		Source         depsource.Source
 	}
 	groups := make(map[groupKey]*groupedEntry)
 	var order []groupKey
 
 	for _, e := range entries {
 		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType}
+		// Keep each displayed source transition in its own group.
+		if e.ChangeType == changeTypeModified && e.Source != e.PreviousSource {
+			key.PreviousSource = e.PreviousSource
+			key.Source = e.Source
+		}
 		if g, ok := groups[key]; ok {
 			// Add to existing group
 			if e.ManifestKind == manifestKindLockfile {
