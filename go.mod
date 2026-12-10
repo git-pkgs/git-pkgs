@@ -20,7 +20,7 @@ require (
 	github.com/git-pkgs/sbom v0.2.0
 	github.com/git-pkgs/spdx v0.3.6
 	github.com/git-pkgs/vers v0.7.2
-	github.com/git-pkgs/vulns v0.2.4
+	github.com/git-pkgs/vulns v0.3.0
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/go-git/go-git/v5 v5.19.4
 	github.com/mattn/go-isatty v0.0.24
