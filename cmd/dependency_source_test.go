@@ -3,6 +3,8 @@ package cmd_test
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -123,5 +125,62 @@ shared = { git = "https://example.org/shared.git", version = "1" }
 	}
 	if strings.TrimSpace(out) != "[]" {
 		t.Fatalf("spurious modification: %s", out)
+	}
+}
+
+func TestDependencySourceUsesPriorDeclarationInSameScope(t *testing.T) {
+	dir := createTestRepo(t)
+	const library = `[package]
+name = "shared"
+version = "1.0.0"
+edition = "2021"
+`
+	newSource := func() string {
+		dep := createTestRepo(t)
+		addFileAndCommit(t, dep, "Cargo.toml", library, "Add dependency manifest")
+		addFileAndCommit(t, dep, "src/lib.rs", "", "Add library target")
+		path := "/" + strings.TrimPrefix(filepath.ToSlash(dep), "/")
+		return (&url.URL{Scheme: "file", Path: path}).String()
+	}
+	previous, current := newSource(), newSource()
+	addFileAndCommit(t, dir, "src/lib.rs", "", "Add root library target")
+	const header = `[package]
+name = "tool"
+version = "0.1.0"
+edition = "2021"
+`
+	const declaration = `[%s]
+shared = { git = "%s", version = "1" }
+`
+	before := header + fmt.Sprintf(declaration, "dependencies", previous) + fmt.Sprintf(declaration, "build-dependencies", previous)
+	after := header + fmt.Sprintf(declaration, "build-dependencies", current)
+	addFileAndCommit(t, dir, "Cargo.toml", before, "Declare one source in both scopes")
+	addFileAndCommit(t, dir, "Cargo.toml", after, "Change the build source and remove runtime")
+	defer chdir(t, dir)()
+
+	for _, mode := range []string{"direct", "indexed"} {
+		if mode == "indexed" {
+			if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, _, err := runCmd(t, "show", "--format", "json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []struct {
+			Change        string `json:"change_type"`
+			Scope         string `json:"dependency_type"`
+			PreviousScope string `json:"previous_dependency_type"`
+			Source        struct{ Value string }
+			Previous      struct{ Value string } `json:"previous_source"`
+		}
+		if err := json.Unmarshal([]byte(out), &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].Change != "modified" || rows[0].Scope != "build" ||
+			rows[0].PreviousScope != "" || rows[0].Previous.Value != previous || rows[0].Source.Value != current {
+			t.Errorf("%s: expected the build source to change within its scope, got %s", mode, out)
+		}
 	}
 }

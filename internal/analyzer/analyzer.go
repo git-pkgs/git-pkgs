@@ -639,9 +639,10 @@ func (r *Result) addManifestLicense(path string, parsed *manifests.ParseResult, 
 
 // changedDeclaration finds a prior declaration of this version to compare.
 // A package may be declared in multiple scopes: an exact match anywhere in
-// the old declarations means this one did not change.
+// the old declarations means this one did not change. Otherwise, prefer
+// the prior declaration in this scope before considering a scope move.
 func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
-	var match *manifests.Dependency
+	var sameScope, match *manifests.Dependency
 	for i := range versions {
 		old := &versions[i]
 		if old.Version != dep.Version {
@@ -650,11 +651,14 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 		if old.Source == dep.Source && old.Scope == dep.Scope {
 			return nil
 		}
+		if sameScope == nil && old.Scope == dep.Scope {
+			sameScope = old
+		}
 		if match == nil || old.Source == dep.Source {
 			match = old
 		}
 	}
-	return match
+	return cmp.Or(sameScope, match)
 }
 
 func (a *Analyzer) parseManifestInTree(tree *object.Tree, path string) (*manifests.ParseResult, error) {
