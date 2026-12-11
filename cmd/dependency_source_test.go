@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,5 +187,52 @@ shared = { git = "%s", version = "1" }
 			rows[0].PreviousScope != "" || rows[0].Previous.Value != previous || rows[0].Source.Value != current {
 			t.Errorf("%s: expected the build source to change within its scope, got %s", mode, out)
 		}
+	}
+}
+
+func TestSwiftVersionBumpWithResolvedRevision(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "Sources/Client/Client.swift", "import SwiftLib\n", "Add client")
+	const source = "https://example.org/swift-lib.git"
+	for _, release := range []struct{ version, revision string }{
+		{"1.0.0", "d41d723161b0e3190f081cceadbcdec8688548dc"},
+		{"2.0.0", "3dedfd08e3acb1baf007fc4c7042b80268dcd86b"},
+	} {
+		manifest := fmt.Sprintf(`// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Client",
+    dependencies: [.package(url: "%s", from: "%s")],
+    targets: [.target(name: "Client", dependencies: [.product(name: "SwiftLib", package: "swift-lib")])]
+)
+`, source, release.version)
+		lockfile := fmt.Sprintf(`{"version":2,"pins":[{
+			"identity":"swift-lib","kind":"remoteSourceControl","location":%q,
+			"state":{"version":%q,"revision":%q}
+		}]}`, source, release.version, release.revision)
+		writeFile(t, dir, "Package.resolved", lockfile)
+		if out, err := exec.Command("git", "-C", dir, "add", "Package.resolved").CombinedOutput(); err != nil {
+			t.Fatalf("staging lockfile: %s: %v", out, err)
+		}
+		addFileAndCommit(t, dir, "Package.swift", manifest, "Set version "+release.version)
+	}
+	defer chdir(t, dir)()
+	run := func(args ...string) string {
+		t.Helper()
+		stdout, stderr, err := runCmd(t, args...)
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, stderr)
+		}
+		return stdout
+	}
+	show := run("show")
+	if !strings.Contains(show, "1.0.0 -> 2.0.0") || strings.Contains(show, "[git ") {
+		t.Errorf("expected a version bump without a source annotation:\n%s", show)
+	}
+	run("init", "--no-hooks")
+	history := run("history", "example.org/swift-lib")
+	if strings.Count(history, " Updated ") != 1 || !strings.Contains(history, " -> >=2.0.0 <3.0.0 (2.0.0)") || strings.Contains(history, "[git ") {
+		t.Errorf("expected one update with the constraint and resolved version:\n%s", history)
 	}
 }

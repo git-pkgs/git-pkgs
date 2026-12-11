@@ -141,8 +141,8 @@ func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 
 	for _, e := range entries {
 		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType}
-		// Keep each displayed source transition in its own group.
-		if e.ChangeType == changeTypeModified && e.Source != e.PreviousSource {
+		// A version bump can change a lockfile revision without changing the manifest source.
+		if e.ChangeType == changeTypeModified && e.PreviousRequirement == "" && e.Source != e.PreviousSource {
 			key.PreviousSource = e.PreviousSource
 			key.Source = e.Source
 		}
@@ -233,7 +233,7 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 			line = fmt.Sprintf("%s %s", date, capitalize(g.ChangeType))
 		}
 
-		if g.ChangeType == changeTypeModified && g.Source != g.PreviousSource {
+		if g.ChangeType == changeTypeModified && g.PreviousRequirement == "" && g.Source != g.PreviousSource {
 			line += Sanitize(fmt.Sprintf(" [%s -> %s]", g.PreviousSource, g.Source))
 		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)

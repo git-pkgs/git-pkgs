@@ -4,9 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"strings"
 	"time"
+
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 // SQL query filter fragments
@@ -680,7 +681,6 @@ func (db *DB) GetCommitsWithChanges(opts LogOptions) ([]CommitWithChanges, error
 }
 
 type HistoryEntry struct {
-	Source              depsource.Source `json:"source,omitzero"`
 	SHA                 string           `json:"sha"`
 	Message             string           `json:"message"`
 	AuthorName          string           `json:"author_name"`
@@ -691,6 +691,7 @@ type HistoryEntry struct {
 	ChangeType          string           `json:"change_type"`
 	Requirement         string           `json:"requirement"`
 	PreviousRequirement string           `json:"previous_requirement,omitempty"`
+	Source              depsource.Source `json:"source,omitzero"`
 	PreviousSource      depsource.Source `json:"previous_source,omitzero"`
 	ManifestPath        string           `json:"manifest_path"`
 	ManifestKind        string           `json:"manifest_kind"`

@@ -4,9 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"strings"
 	"time"
+
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 const (
