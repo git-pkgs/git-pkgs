@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 // SQL query filter fragments
@@ -238,7 +240,7 @@ func (db *DB) GetLastSnapshot(branchID int64) (map[string]SnapshotInfo, error) {
 	}
 
 	rows, err := db.Query(`
-		SELECT m.path, m.ecosystem, ds.name, ds.ecosystem, ds.purl, ds.requirement, ds.dependency_type, ds.integrity, ds.direct
+		SELECT m.path, m.ecosystem, ds.name, ds.ecosystem, ds.purl, ds.requirement, ds.dependency_type, ds.integrity, ds.source, ds.direct
 		FROM dependency_snapshots ds
 		JOIN manifests m ON m.id = ds.manifest_id
 		WHERE ds.commit_id = ?
@@ -254,7 +256,7 @@ func (db *DB) GetLastSnapshot(branchID int64) (map[string]SnapshotInfo, error) {
 		var info SnapshotInfo
 		var manifestEcosystem, ecosystem, purl, requirement, depType, integrity sql.NullString
 
-		if err := rows.Scan(&path, &manifestEcosystem, &name, &ecosystem, &purl, &requirement, &depType, &integrity, &info.Direct); err != nil {
+		if err := rows.Scan(&path, &manifestEcosystem, &name, &ecosystem, &purl, &requirement, &depType, &integrity, &info.Source, &info.Direct); err != nil {
 			return nil, err
 		}
 
@@ -302,16 +304,17 @@ func (db *DB) GetMaxPosition(branchID int64) (int, error) {
 }
 
 type Dependency struct {
-	Name              string `json:"name"`
-	Ecosystem         string `json:"ecosystem"`
-	PURL              string `json:"purl"`
-	Requirement       string `json:"requirement"`
-	DependencyType    string `json:"dependency_type"`
-	Integrity         string `json:"integrity,omitempty"`
-	ManifestPath      string `json:"manifest_path"`
-	ManifestKind      string `json:"manifest_kind"`
-	ManifestEcosystem string `json:"-"`
-	Direct            bool   `json:"-"`
+	Name              string           `json:"name"`
+	Ecosystem         string           `json:"ecosystem"`
+	PURL              string           `json:"purl"`
+	Source            depsource.Source `json:"source,omitzero"`
+	Requirement       string           `json:"requirement"`
+	DependencyType    string           `json:"dependency_type"`
+	Integrity         string           `json:"integrity,omitempty"`
+	ManifestPath      string           `json:"manifest_path"`
+	ManifestKind      string           `json:"manifest_kind"`
+	ManifestEcosystem string           `json:"-"`
+	Direct            bool             `json:"-"`
 }
 
 // ManifestLicense is the declared license state of a package manifest at a
@@ -479,7 +482,7 @@ func (db *DB) GetLatestDependencies(branchID int64) ([]Dependency, error) {
 
 func (db *DB) getDependenciesForCommitID(commitID int64) ([]Dependency, error) {
 	rows, err := db.Query(`
-		SELECT ds.name, ds.ecosystem, ds.purl, ds.requirement, ds.dependency_type, ds.integrity, ds.direct, m.path, m.kind, m.ecosystem
+		SELECT ds.name, ds.ecosystem, ds.purl, ds.requirement, ds.dependency_type, ds.integrity, ds.source, ds.direct, m.path, m.kind, m.ecosystem
 		FROM dependency_snapshots ds
 		JOIN manifests m ON m.id = ds.manifest_id
 		WHERE ds.commit_id = ? AND ds.name != '_EMPTY_MARKER_'
@@ -495,7 +498,7 @@ func (db *DB) getDependenciesForCommitID(commitID int64) ([]Dependency, error) {
 		var d Dependency
 		var ecosystem, purl, requirement, depType, integrity, kind, manifestEcosystem sql.NullString
 
-		if err := rows.Scan(&d.Name, &ecosystem, &purl, &requirement, &depType, &integrity, &d.Direct, &d.ManifestPath, &kind, &manifestEcosystem); err != nil {
+		if err := rows.Scan(&d.Name, &ecosystem, &purl, &requirement, &depType, &integrity, &d.Source, &d.Direct, &d.ManifestPath, &kind, &manifestEcosystem); err != nil {
 			return nil, err
 		}
 		d.ManifestEcosystem = manifestEcosystem.String
@@ -526,16 +529,18 @@ func (db *DB) getDependenciesForCommitID(commitID int64) ([]Dependency, error) {
 }
 
 type Change struct {
-	Name                   string `json:"name"`
-	Ecosystem              string `json:"ecosystem"`
-	PURL                   string `json:"purl"`
-	ChangeType             string `json:"change_type"`
-	Requirement            string `json:"requirement"`
-	PreviousRequirement    string `json:"previous_requirement,omitempty"`
-	DependencyType         string `json:"dependency_type"`
-	PreviousDependencyType string `json:"previous_dependency_type,omitempty"`
-	ManifestPath           string `json:"manifest_path"`
-	ManifestEcosystem      string `json:"-"`
+	Name                   string           `json:"name"`
+	Ecosystem              string           `json:"ecosystem"`
+	PURL                   string           `json:"purl"`
+	Source                 depsource.Source `json:"source,omitzero"`
+	ChangeType             string           `json:"change_type"`
+	Requirement            string           `json:"requirement"`
+	PreviousRequirement    string           `json:"previous_requirement,omitempty"`
+	PreviousSource         depsource.Source `json:"previous_source,omitzero"`
+	DependencyType         string           `json:"dependency_type"`
+	PreviousDependencyType string           `json:"previous_dependency_type,omitempty"`
+	ManifestPath           string           `json:"manifest_path"`
+	ManifestEcosystem      string           `json:"-"`
 }
 
 type CommitWithChanges struct {
@@ -676,18 +681,20 @@ func (db *DB) GetCommitsWithChanges(opts LogOptions) ([]CommitWithChanges, error
 }
 
 type HistoryEntry struct {
-	SHA                 string `json:"sha"`
-	Message             string `json:"message"`
-	AuthorName          string `json:"author_name"`
-	AuthorEmail         string `json:"author_email"`
-	CommittedAt         string `json:"committed_at"`
-	Name                string `json:"name"`
-	Ecosystem           string `json:"ecosystem"`
-	ChangeType          string `json:"change_type"`
-	Requirement         string `json:"requirement"`
-	PreviousRequirement string `json:"previous_requirement,omitempty"`
-	ManifestPath        string `json:"manifest_path"`
-	ManifestKind        string `json:"manifest_kind"`
+	SHA                 string           `json:"sha"`
+	Message             string           `json:"message"`
+	AuthorName          string           `json:"author_name"`
+	AuthorEmail         string           `json:"author_email"`
+	CommittedAt         string           `json:"committed_at"`
+	Name                string           `json:"name"`
+	Ecosystem           string           `json:"ecosystem"`
+	ChangeType          string           `json:"change_type"`
+	Requirement         string           `json:"requirement"`
+	PreviousRequirement string           `json:"previous_requirement,omitempty"`
+	Source              depsource.Source `json:"source,omitzero"`
+	PreviousSource      depsource.Source `json:"previous_source,omitzero"`
+	ManifestPath        string           `json:"manifest_path"`
+	ManifestKind        string           `json:"manifest_kind"`
 }
 
 type HistoryOptions struct {
@@ -1518,7 +1525,7 @@ func (db *DB) GetBlame(opts BlameOptions) ([]BlameEntry, error) {
 func (db *DB) GetPackageHistory(opts HistoryOptions) ([]HistoryEntry, error) {
 	query := `
 		SELECT c.sha, c.message, c.author_name, c.author_email, c.committed_at,
-		       dc.name, dc.ecosystem, dc.change_type, dc.requirement, dc.previous_requirement, m.path, m.kind
+		       dc.name, dc.ecosystem, dc.change_type, dc.requirement, dc.previous_requirement, dc.source, dc.previous_source, m.path, m.kind
 		FROM dependency_changes dc
 		JOIN commits c ON c.id = dc.commit_id
 		JOIN branch_commits bc ON bc.commit_id = c.id
@@ -1567,7 +1574,7 @@ func (db *DB) GetPackageHistory(opts HistoryOptions) ([]HistoryEntry, error) {
 		var message, authorName, authorEmail, ecosystem, requirement, prevReq, manifestKind sql.NullString
 
 		if err := rows.Scan(&e.SHA, &message, &authorName, &authorEmail, &e.CommittedAt,
-			&e.Name, &ecosystem, &e.ChangeType, &requirement, &prevReq, &e.ManifestPath, &manifestKind); err != nil {
+			&e.Name, &ecosystem, &e.ChangeType, &requirement, &prevReq, &e.Source, &e.PreviousSource, &e.ManifestPath, &manifestKind); err != nil {
 			return nil, err
 		}
 
@@ -1601,7 +1608,7 @@ func (db *DB) GetPackageHistory(opts HistoryOptions) ([]HistoryEntry, error) {
 
 func (db *DB) GetChangesForCommit(sha string) ([]Change, error) {
 	rows, err := db.Query(`
-		SELECT dc.name, dc.ecosystem, dc.purl, dc.change_type, dc.requirement, dc.previous_requirement, dc.dependency_type, dc.previous_dependency_type, m.path, m.ecosystem
+		SELECT dc.name, dc.ecosystem, dc.purl, dc.change_type, dc.requirement, dc.previous_requirement, dc.source, dc.previous_source, dc.dependency_type, dc.previous_dependency_type, m.path, m.ecosystem
 		FROM dependency_changes dc
 		JOIN commits c ON c.id = dc.commit_id
 		JOIN manifests m ON m.id = dc.manifest_id
@@ -1618,7 +1625,7 @@ func (db *DB) GetChangesForCommit(sha string) ([]Change, error) {
 		var c Change
 		var ecosystem, purl, requirement, prevReq, depType, prevDepType, manifestEcosystem sql.NullString
 
-		if err := rows.Scan(&c.Name, &ecosystem, &purl, &c.ChangeType, &requirement, &prevReq, &depType, &prevDepType, &c.ManifestPath, &manifestEcosystem); err != nil {
+		if err := rows.Scan(&c.Name, &ecosystem, &purl, &c.ChangeType, &requirement, &prevReq, &c.Source, &c.PreviousSource, &depType, &prevDepType, &c.ManifestPath, &manifestEcosystem); err != nil {
 			return nil, err
 		}
 		c.ManifestEcosystem = manifestEcosystem.String
@@ -1662,7 +1669,7 @@ func (db *DB) GetChangesForCommits(shas []string) (map[string][]Change, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT c.sha, dc.name, dc.ecosystem, dc.purl, dc.change_type, dc.requirement, dc.previous_requirement, dc.dependency_type, dc.previous_dependency_type, m.path, m.ecosystem
+		SELECT c.sha, dc.name, dc.ecosystem, dc.purl, dc.change_type, dc.requirement, dc.previous_requirement, dc.source, dc.previous_source, dc.dependency_type, dc.previous_dependency_type, m.path, m.ecosystem
 		FROM dependency_changes dc
 		JOIN commits c ON c.id = dc.commit_id
 		JOIN manifests m ON m.id = dc.manifest_id
@@ -1682,7 +1689,7 @@ func (db *DB) GetChangesForCommits(shas []string) (map[string][]Change, error) {
 		var ch Change
 		var ecosystem, purl, requirement, prevReq, depType, prevDepType, manifestEcosystem sql.NullString
 
-		if err := rows.Scan(&sha, &ch.Name, &ecosystem, &purl, &ch.ChangeType, &requirement, &prevReq, &depType, &prevDepType, &ch.ManifestPath, &manifestEcosystem); err != nil {
+		if err := rows.Scan(&sha, &ch.Name, &ecosystem, &purl, &ch.ChangeType, &requirement, &prevReq, &ch.Source, &ch.PreviousSource, &depType, &prevDepType, &ch.ManifestPath, &manifestEcosystem); err != nil {
 			return nil, err
 		}
 		ch.ManifestEcosystem = manifestEcosystem.String
@@ -3303,9 +3310,9 @@ func (db *DB) StoreSnapshot(branchID int64, commit CommitInfo, snapshots []Snaps
 
 		// Insert snapshot (use OR IGNORE to handle duplicates within the same manifest)
 		_, err = tx.Exec(`
-			INSERT OR IGNORE INTO dependency_snapshots (commit_id, manifest_id, name, ecosystem, purl, requirement, dependency_type, integrity, direct, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, commitID, manifestID, s.Name, s.Ecosystem, s.PURL, s.Requirement, s.DependencyType, s.Integrity, s.Direct, now, now)
+			INSERT OR IGNORE INTO dependency_snapshots (commit_id, manifest_id, name, ecosystem, purl, requirement, source, dependency_type, integrity, direct, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, commitID, manifestID, s.Name, s.Ecosystem, s.PURL, s.Requirement, s.Source, s.DependencyType, s.Integrity, s.Direct, now, now)
 		if err != nil {
 			return fmt.Errorf("inserting snapshot: %w", err)
 		}

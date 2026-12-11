@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 const (
@@ -39,9 +41,11 @@ type ChangeInfo struct {
 	Name                   string
 	Ecosystem              string
 	PURL                   string
+	Source                 depsource.Source
 	ChangeType             string
 	Requirement            string
 	PreviousRequirement    string
+	PreviousSource         depsource.Source
 	DependencyType         string
 	PreviousDependencyType string
 }
@@ -53,6 +57,7 @@ type SnapshotInfo struct {
 	Ecosystem         string
 	ManifestEcosystem string
 	PURL              string
+	Source            depsource.Source
 	Requirement       string
 	DependencyType    string
 	Integrity         string
@@ -610,8 +615,8 @@ func (w *BatchWriter) insertChanges(tx *sql.Tx, commitIDs map[string]int64, now 
 		return nil
 	}
 
-	// Changes have 12 columns, so max rows per batch = MaxSQLVariables / 12
-	const columnsPerRow = 12
+	// Changes have 14 columns, so max rows per batch = MaxSQLVariables / 14
+	const columnsPerRow = 14
 	maxRowsPerBatch := MaxSQLVariables / columnsPerRow
 
 	for start := 0; start < len(pending); start += maxRowsPerBatch {
@@ -622,14 +627,14 @@ func (w *BatchWriter) insertChanges(tx *sql.Tx, commitIDs map[string]int64, now 
 		batch := pending[start:end]
 
 		var sb strings.Builder
-		sb.WriteString("INSERT INTO dependency_changes (commit_id, manifest_id, name, ecosystem, purl, change_type, requirement, previous_requirement, dependency_type, previous_dependency_type, created_at, updated_at) VALUES ")
+		sb.WriteString("INSERT INTO dependency_changes (commit_id, manifest_id, name, ecosystem, purl, change_type, requirement, previous_requirement, source, previous_source, dependency_type, previous_dependency_type, created_at, updated_at) VALUES ")
 
 		args := make([]any, 0, len(batch)*columnsPerRow)
 		for i, pc := range batch {
 			if i > 0 {
 				sb.WriteString(",")
 			}
-			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?)")
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 			args = append(args,
 				commitIDs[pc.sha],
 				w.manifestCache[pc.manifest.Path],
@@ -639,6 +644,8 @@ func (w *BatchWriter) insertChanges(tx *sql.Tx, commitIDs map[string]int64, now 
 				pc.change.ChangeType,
 				pc.change.Requirement,
 				pc.change.PreviousRequirement,
+				pc.change.Source,
+				pc.change.PreviousSource,
 				pc.change.DependencyType,
 				pc.change.PreviousDependencyType,
 				now,
@@ -659,8 +666,8 @@ func (w *BatchWriter) insertSnapshots(tx *sql.Tx, commitIDs map[string]int64, no
 		return nil
 	}
 
-	// Snapshots have 11 columns, so max rows per batch = MaxSQLVariables / 11
-	const columnsPerRow = 11
+	// Snapshots have 12 columns, so max rows per batch = MaxSQLVariables / 12
+	const columnsPerRow = 12
 	maxRowsPerBatch := MaxSQLVariables / columnsPerRow
 
 	for start := 0; start < len(pending); start += maxRowsPerBatch {
@@ -671,14 +678,14 @@ func (w *BatchWriter) insertSnapshots(tx *sql.Tx, commitIDs map[string]int64, no
 		batch := pending[start:end]
 
 		var sb strings.Builder
-		sb.WriteString("INSERT OR IGNORE INTO dependency_snapshots (commit_id, manifest_id, name, ecosystem, purl, requirement, dependency_type, integrity, direct, created_at, updated_at) VALUES ")
+		sb.WriteString("INSERT OR IGNORE INTO dependency_snapshots (commit_id, manifest_id, name, ecosystem, purl, requirement, source, dependency_type, integrity, direct, created_at, updated_at) VALUES ")
 
 		args := make([]any, 0, len(batch)*columnsPerRow)
 		for i, ps := range batch {
 			if i > 0 {
 				sb.WriteString(",")
 			}
-			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?)")
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?)")
 			args = append(args,
 				commitIDs[ps.sha],
 				w.manifestCache[ps.manifest.Path],
@@ -686,6 +693,7 @@ func (w *BatchWriter) insertSnapshots(tx *sql.Tx, commitIDs map[string]int64, no
 				ps.snapshot.Ecosystem,
 				ps.snapshot.PURL,
 				ps.snapshot.Requirement,
+				ps.snapshot.Source,
 				ps.snapshot.DependencyType,
 				ps.snapshot.Integrity,
 				ps.snapshot.Direct,
