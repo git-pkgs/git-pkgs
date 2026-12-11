@@ -108,7 +108,10 @@ git pkgs list
 git pkgs list --commit=abc123
 git pkgs list --ecosystem=rubygems
 git pkgs list --manifest=Gemfile
+git pkgs list --format=json --purl=minimal
 ```
+
+Use `--purl=minimal` with JSON output to emit package URLs without versions, qualifiers, or subpaths for registry lookups. The default `--purl=full` preserves the stored package URLs.
 
 Example output:
 ```
@@ -500,9 +503,12 @@ git pkgs sbom                      # CycloneDX JSON (default)
 git pkgs sbom --type spdx          # SPDX JSON
 git pkgs sbom -f xml               # XML instead of JSON
 git pkgs sbom --name my-project    # custom project name
+git pkgs sbom --purl=minimal       # base package URLs for registry lookups
 ```
 
 Includes package URLs (purls), versions, and licenses (fetched from registries). CycloneDX output also includes each component's manifest path, declared requirement, and dependency type as occurrence properties. SPDX output omits occurrence metadata because SPDX 2.3 has no package-properties field. When a component's source repository is a declared fork on GitHub or Bitbucket, CycloneDX output lists the upstream repository under `pedigree.ancestors`, such as `pkg:github/d3/d3` for `@plotly/d3`, without inferring an upstream package or version. Use `--skip-enrichment` to omit license and ancestry lookups.
+
+`--purl=minimal` emits base package URLs for dependencies while preserving component versions, references, and enrichment. The default is `--purl=full`.
 
 ### Diff between commits or working tree
 
