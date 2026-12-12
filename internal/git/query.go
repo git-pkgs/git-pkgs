@@ -135,6 +135,7 @@ func (r *Repository) IndexCommitSnapshot(db *database.DB, branchID int64, sha st
 			Ecosystem:         c.Ecosystem,
 			ManifestEcosystem: c.ManifestEcosystem,
 			PURL:              c.PURL,
+			Source:            c.Source,
 			Requirement:       c.Requirement,
 			DependencyType:    c.DependencyType,
 			Integrity:         c.Integrity,

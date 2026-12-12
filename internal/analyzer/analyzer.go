@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/git-pkgs/git-pkgs/internal/config"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"github.com/git-pkgs/gitignore"
 	"github.com/git-pkgs/manifests"
 	"github.com/go-git/go-git/v5"
@@ -32,9 +33,11 @@ type Change struct {
 	Kind                   string
 	Name                   string
 	PURL                   string
+	Source                 depsource.Source
 	ChangeType             string // "added", "modified", "removed"
 	Requirement            string
 	PreviousRequirement    string
+	PreviousSource         depsource.Source
 	DependencyType         string
 	PreviousDependencyType string
 	Integrity              string
@@ -46,6 +49,7 @@ type SnapshotEntry struct {
 	ManifestEcosystem string // the ecosystem of the file that declares it
 	Kind              string
 	PURL              string
+	Source            depsource.Source
 	Requirement       string
 	DependencyType    string
 	Integrity         string
@@ -346,6 +350,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				Kind:              string(deps.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				ChangeType:        "added",
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
@@ -360,6 +365,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				ManifestEcosystem: deps.Ecosystem,
 				Kind:              string(deps.Kind),
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -440,36 +446,39 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 
 			// Check if this exact name+version existed before
 			if beforeByNameVersion[nameVersion] {
-				// Same name+version exists, check if scope changed
-				for _, before := range beforeVersions[dep.Name] {
-					if before.Version == dep.Version && before.Scope != dep.Scope {
-						result.Changes = append(result.Changes, Change{
-							ManifestPath:           path,
-							Ecosystem:              cmp.Or(dep.Ecosystem, afterDeps.Ecosystem),
-							ManifestEcosystem:      afterDeps.Ecosystem,
-							Kind:                   string(afterDeps.Kind),
-							Name:                   dep.Name,
-							PURL:                   dep.PURL,
-							ChangeType:             "modified",
-							Requirement:            dep.Version,
-							DependencyType:         string(dep.Scope),
-							PreviousDependencyType: string(before.Scope),
-							Integrity:              integrity,
-							Direct:                 dep.Direct,
-						})
-						break
+				// A declaration can change without a version change (scope, URL, branch, etc.).
+				if before := changedDeclaration(beforeVersions[dep.Name], dep); before != nil {
+					var oldScope string
+					if before.Scope != dep.Scope {
+						oldScope = string(before.Scope)
 					}
+					result.Changes = append(result.Changes, Change{
+						ManifestPath:           path,
+						Ecosystem:              cmp.Or(dep.Ecosystem, afterDeps.Ecosystem),
+						ManifestEcosystem:      afterDeps.Ecosystem,
+						Kind:                   string(afterDeps.Kind),
+						Name:                   dep.Name,
+						PURL:                   dep.PURL,
+						Source:                 depsource.From(dep.Source),
+						ChangeType:             "modified",
+						Requirement:            dep.Version,
+						DependencyType:         string(dep.Scope),
+						PreviousDependencyType: oldScope,
+						PreviousSource:         depsource.From(before.Source),
+						Integrity:              integrity,
+						Direct:                 dep.Direct,
+					})
 				}
 			} else if versions, exists := beforeVersions[dep.Name]; exists {
 				// Same name but different version - find which old version was replaced
-				var previousVersion string
+				var replaced *manifests.Dependency
 				for _, before := range versions {
 					if !afterByNameVersion[dep.Name+"\x00"+before.Version] {
-						previousVersion = before.Version
+						replaced = &before
 						break
 					}
 				}
-				if previousVersion == "" {
+				if replaced == nil {
 					// All old versions still exist, this is a newly added version
 					result.Changes = append(result.Changes, Change{
 						ManifestPath:      path,
@@ -478,6 +487,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 						Kind:              string(afterDeps.Kind),
 						Name:              dep.Name,
 						PURL:              dep.PURL,
+						Source:            depsource.From(dep.Source),
 						ChangeType:        "added",
 						Requirement:       dep.Version,
 						DependencyType:    string(dep.Scope),
@@ -492,9 +502,11 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 						Kind:                string(afterDeps.Kind),
 						Name:                dep.Name,
 						PURL:                dep.PURL,
+						Source:              depsource.From(dep.Source),
 						ChangeType:          "modified",
 						Requirement:         dep.Version,
-						PreviousRequirement: previousVersion,
+						PreviousRequirement: replaced.Version,
+						PreviousSource:      depsource.From(replaced.Source),
 						DependencyType:      string(dep.Scope),
 						Integrity:           integrity,
 						Direct:              dep.Direct,
@@ -509,6 +521,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 					Kind:              string(afterDeps.Kind),
 					Name:              dep.Name,
 					PURL:              dep.PURL,
+					Source:            depsource.From(dep.Source),
 					ChangeType:        "added",
 					Requirement:       dep.Version,
 					DependencyType:    string(dep.Scope),
@@ -522,6 +535,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				ManifestEcosystem: afterDeps.Ecosystem,
 				Kind:              string(afterDeps.Kind),
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -550,6 +564,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 							Kind:              string(beforeDeps.Kind),
 							Name:              dep.Name,
 							PURL:              dep.PURL,
+							Source:            depsource.From(dep.Source),
 							ChangeType:        "removed",
 							Requirement:       dep.Version,
 							DependencyType:    string(dep.Scope),
@@ -588,6 +603,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 				Kind:              string(deps.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				ChangeType:        "removed",
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
@@ -619,6 +635,30 @@ func (r *Result) addManifestLicense(path string, parsed *manifests.ParseResult, 
 		LicenseFile:  parsed.LicenseFile,
 		Removed:      removed,
 	})
+}
+
+// changedDeclaration finds a prior declaration of this version to compare.
+// A package may be declared in multiple scopes: an exact match anywhere in
+// the old declarations means this one did not change. Otherwise, prefer
+// the prior declaration in this scope before considering a scope move.
+func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
+	var sameScope, match *manifests.Dependency
+	for i := range versions {
+		old := &versions[i]
+		if old.Version != dep.Version {
+			continue
+		}
+		if old.Source == dep.Source && old.Scope == dep.Scope {
+			return nil
+		}
+		if sameScope == nil && old.Scope == dep.Scope {
+			sameScope = old
+		}
+		if match == nil || old.Source == dep.Source {
+			match = old
+		}
+	}
+	return cmp.Or(sameScope, match)
 }
 
 func (a *Analyzer) parseManifestInTree(tree *object.Tree, path string) (*manifests.ParseResult, error) {
@@ -688,6 +728,7 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 				Kind:              string(result.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,
@@ -881,6 +922,7 @@ func (a *Analyzer) DependenciesInWorkingDir(root string, includeSubmodules bool)
 				Kind:              string(result.Kind),
 				Name:              dep.Name,
 				PURL:              dep.PURL,
+				Source:            depsource.From(dep.Source),
 				Requirement:       dep.Version,
 				DependencyType:    string(dep.Scope),
 				Integrity:         integrity,

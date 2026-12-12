@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"github.com/git-pkgs/git-pkgs/internal/git"
 	"github.com/spf13/cobra"
 )
@@ -128,17 +129,23 @@ type groupedEntry struct {
 }
 
 func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
-	// Group by (SHA, Name, ChangeType)
 	type groupKey struct {
-		SHA        string
-		Name       string
-		ChangeType string
+		SHA            string
+		Name           string
+		ChangeType     string
+		PreviousSource depsource.Source
+		Source         depsource.Source
 	}
 	groups := make(map[groupKey]*groupedEntry)
 	var order []groupKey
 
 	for _, e := range entries {
 		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType}
+		// A version bump can change a lockfile revision without changing the manifest source.
+		if e.ChangeType == changeTypeModified && e.PreviousRequirement == "" && e.Source != e.PreviousSource {
+			key.PreviousSource = e.PreviousSource
+			key.Source = e.Source
+		}
 		if g, ok := groups[key]; ok {
 			// Add to existing group
 			if e.ManifestKind == manifestKindLockfile {
@@ -226,6 +233,9 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 			line = fmt.Sprintf("%s %s", date, capitalize(g.ChangeType))
 		}
 
+		if g.ChangeType == changeTypeModified && g.PreviousRequirement == "" && g.Source != g.PreviousSource {
+			line += Sanitize(fmt.Sprintf(" [%s -> %s]", g.PreviousSource, g.Source))
+		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 
 		// Show package name if showing all packages or multiple match
