@@ -268,8 +268,6 @@ func computeDiffBy(fromDeps, toDeps []database.Dependency, by string) *DiffResul
 	return result
 }
 
-// diffDependencyGroup cancels matching declarations, then pairs the remaining
-// old and new declarations in sorted order before reporting surplus entries.
 func diffDependencyGroup(result *DiffResult, fromList, toList []database.Dependency) {
 	slices.SortFunc(fromList, compareDiffDependencies)
 	slices.SortFunc(toList, compareDiffDependencies)
@@ -486,16 +484,15 @@ func outputDiffText(cmd *cobra.Command, result *DiffResult) error {
 	if len(result.Modified) > 0 {
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), Bold("Modified:"))
 		for _, e := range result.Modified {
-			change := fmt.Sprintf("%s -> %s", Dim(e.FromRequirement), e.ToRequirement)
-			if e.FromSource != e.ToSource {
-				sourceChange := fmt.Sprintf("%s -> %s", Dim(Sanitize(e.FromSource.String())), Sanitize(e.ToSource.String()))
-				if e.FromRequirement == e.ToRequirement {
-					change = sourceChange
-				} else {
-					change += " [" + sourceChange + "]"
-				}
+			line := fmt.Sprintf("  %s %s", Yellow("~"), Yellow(e.Name))
+			if e.FromRequirement != e.ToRequirement {
+				line += fmt.Sprintf(" %s -> %s", Dim(e.FromRequirement), e.ToRequirement)
+			} else if e.ToRequirement != "" {
+				line += " " + e.ToRequirement
 			}
-			line := fmt.Sprintf("  %s %s %s", Yellow("~"), Yellow(e.Name), change)
+			if e.FromSource != e.ToSource {
+				line += fmt.Sprintf(" [%s -> %s]", Dim(Sanitize(e.FromSource.String())), Sanitize(e.ToSource.String()))
+			}
 			if e.DependencyType != "" && e.DependencyType != depTypeRuntime {
 				line += fmt.Sprintf(" [%s]", e.DependencyType)
 			}

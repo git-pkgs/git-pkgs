@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"github.com/git-pkgs/manifests"
 	"github.com/spf13/cobra"
 )
@@ -92,6 +93,7 @@ func parseFile(filename, defaultFilename string) (parsedDiffFile, error) {
 		deps = append(deps, database.Dependency{
 			Name:           dep.Name,
 			Ecosystem:      cmp.Or(dep.Ecosystem, result.Ecosystem),
+			Source:         depsource.From(dep.Source),
 			Requirement:    dep.Version,
 			ManifestPath:   name,
 			DependencyType: string(dep.Scope),

@@ -487,6 +487,7 @@ func TestDiffCommandSourceChange(t *testing.T) {
 	const manifest = "deno.json"
 	const oldContents = `{"imports":{"shared":"../old.ts","unchanged":"../same.ts"}}`
 	const newContents = `{"imports":{"shared":"../new.ts","unchanged":"../same.ts"}}`
+	const sourceChange = "[path ../old.ts -> path ../new.ts]"
 	addFileAndCommit(t, repoDir, manifest, oldContents, "Add Deno imports")
 	t.Chdir(repoDir)
 	writeFile(t, repoDir, manifest, newContents)
@@ -497,7 +498,7 @@ func TestDiffCommandSourceChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(text, "~ shared path ../old.ts -> path ../new.ts (deno.json)") || strings.Contains(text, "unchanged") {
+		if !strings.Contains(text, "~ shared "+sourceChange+" (deno.json)") || strings.Contains(text, "unchanged") {
 			t.Errorf("unexpected text diff:\n%s", text)
 		}
 
@@ -528,6 +529,15 @@ func TestDiffCommandSourceChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("indexed history", func(t *testing.T) { checkDiff(t, "HEAD~1..HEAD") })
+	for _, args := range [][]string{{"show", "HEAD"}, {"history", "shared"}} {
+		text, _, err := runCmd(t, append(args, "--color=never")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text, sourceChange) {
+			t.Errorf("%v output lacks %q:\n%s", args, sourceChange, text)
+		}
+	}
 }
 
 func TestDiffCommand(t *testing.T) {

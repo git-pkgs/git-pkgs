@@ -596,7 +596,7 @@ func TestComputeDiffDuplicateSources(t *testing.T) {
 	}
 	for _, line := range []string{
 		"~ ordinary 1.0 -> 2.0 (manifest.json)",
-		"~ shared path ../a-old -> path ../a-new (manifest.json)",
+		"~ shared 1.0 [path ../a-old -> path ../a-new] (manifest.json)",
 		"~ shared 1.0 -> 1.1 [path ../z-old -> path ../z-new] (manifest.json)",
 		"- removed path ../removed (manifest.json)",
 	} {

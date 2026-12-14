@@ -1,10 +1,15 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 func TestSortedUniqueLicenses(t *testing.T) {
@@ -50,5 +55,50 @@ func TestParseFileUsesDependencyEcosystem(t *testing.T) {
 	want := map[string]string{"chalk": "npm", "@std/path": "deno"}
 	if len(got) != len(want) || got["chalk"] != want["chalk"] || got["@std/path"] != want["@std/path"] {
 		t.Fatalf("ecosystems = %v, want %v", got, want)
+	}
+}
+
+func TestDiffFileReportsSourceOnlyChange(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	writeManifest := func(importPath string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "deno.json")
+		content := `{"imports":{"shared":"` + importPath + `","unchanged":"../same.ts"}}`
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	from, to := writeManifest("../old.ts"), writeManifest("../new.ts")
+	run := func(format string) string {
+		t.Helper()
+		cmd := NewRootCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"diff-file", "--format", format, from, to})
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	text := run("text")
+	if !strings.Contains(text, "~ shared [path ../old.ts -> path ../new.ts] (deno.json)") ||
+		strings.Contains(text, "unchanged") {
+		t.Errorf("unexpected text diff: %q", text)
+	}
+
+	var result DiffResult
+	if err := json.Unmarshal([]byte(run("json")), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Modified) != 1 || len(result.Added) != 0 || len(result.Removed) != 0 {
+		t.Fatalf("unexpected JSON diff: %+v", result)
+	}
+	entry := result.Modified[0]
+	if entry.Name != "shared" || entry.FromRequirement != "" || entry.ToRequirement != "" ||
+		entry.FromSource != (depsource.Source{Kind: "path", Target: "../old.ts"}) ||
+		entry.ToSource != (depsource.Source{Kind: "path", Target: "../new.ts"}) {
+		t.Errorf("unexpected modified entry: %+v", entry)
 	}
 }
