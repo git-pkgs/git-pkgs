@@ -1,13 +1,15 @@
 package cmd
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/analyzer"
 	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 	"github.com/git-pkgs/git-pkgs/internal/git"
 	"github.com/spf13/cobra"
 )
@@ -48,13 +50,15 @@ type DiffResult struct {
 }
 
 type DiffEntry struct {
-	Name            string `json:"name"`
-	Ecosystem       string `json:"ecosystem,omitempty"`
-	ManifestPath    string `json:"manifest_path"`
-	ManifestKind    string `json:"manifest_kind,omitempty"`
-	DependencyType  string `json:"dependency_type,omitempty"`
-	FromRequirement string `json:"from_requirement,omitempty"`
-	ToRequirement   string `json:"to_requirement,omitempty"`
+	Name            string           `json:"name"`
+	Ecosystem       string           `json:"ecosystem,omitempty"`
+	ManifestPath    string           `json:"manifest_path"`
+	ManifestKind    string           `json:"manifest_kind,omitempty"`
+	DependencyType  string           `json:"dependency_type,omitempty"`
+	FromRequirement string           `json:"from_requirement,omitempty"`
+	ToRequirement   string           `json:"to_requirement,omitempty"`
+	FromSource      depsource.Source `json:"from_source,omitzero"`
+	ToSource        depsource.Source `json:"to_source,omitzero"`
 }
 
 type DeclaredLicenseChange struct {
@@ -216,6 +220,7 @@ func changesToDeps(changes []analyzer.Change) []database.Dependency {
 			Name:           c.Name,
 			Ecosystem:      c.Ecosystem,
 			PURL:           c.PURL,
+			Source:         c.Source,
 			Requirement:    c.Requirement,
 			ManifestPath:   c.ManifestPath,
 			ManifestKind:   c.Kind,
@@ -246,134 +251,12 @@ func computeDiffBy(fromDeps, toDeps []database.Dependency, by string) *DiffResul
 		toMulti[key] = append(toMulti[key], d)
 	}
 
-	// Find added and modified
 	for key, toList := range toMulti {
-		fromList, exists := fromMulti[key]
-		if !exists {
-			// Entirely new package
-			for _, d := range toList {
-				result.Added = append(result.Added, DiffEntry{
-					Name:           d.Name,
-					Ecosystem:      d.Ecosystem,
-					ManifestPath:   d.ManifestPath,
-					ManifestKind:   d.ManifestKind,
-					DependencyType: d.DependencyType,
-					ToRequirement:  d.Requirement,
-				})
-			}
-			continue
-		}
-
-		// Single version on each side: compare directly (shows "modified")
-		if len(fromList) == 1 && len(toList) == 1 {
-			if fromList[0].Requirement != toList[0].Requirement {
-				result.Modified = append(result.Modified, DiffEntry{
-					Name:            toList[0].Name,
-					Ecosystem:       toList[0].Ecosystem,
-					ManifestPath:    toList[0].ManifestPath,
-					ManifestKind:    toList[0].ManifestKind,
-					DependencyType:  toList[0].DependencyType,
-					FromRequirement: fromList[0].Requirement,
-					ToRequirement:   toList[0].Requirement,
-				})
-			}
-			continue
-		}
-
-		// Multiple versions on at least one side: count occurrences of each
-		// version and pair net removals with net additions as Modified.
-		fromCounts := make(map[string]int, len(fromList))
-		for _, d := range fromList {
-			fromCounts[d.Requirement]++
-		}
-		toCounts := make(map[string]int, len(toList))
-		for _, d := range toList {
-			toCounts[d.Requirement]++
-		}
-
-		// Use the first entry as a template for metadata.
-		ref := toList[0]
-
-		// Build lists of individual net removals and net additions.
-		var removedVersions []string
-		var addedVersions []string
-
-		// Versions that decreased in count or disappeared entirely.
-		for ver, fc := range fromCounts {
-			tc := toCounts[ver]
-			if delta := fc - tc; delta > 0 {
-				for i := 0; i < delta; i++ {
-					removedVersions = append(removedVersions, ver)
-				}
-			}
-		}
-		// Versions that increased in count or appeared for the first time.
-		for ver, tc := range toCounts {
-			fc := fromCounts[ver]
-			if delta := tc - fc; delta > 0 {
-				for i := 0; i < delta; i++ {
-					addedVersions = append(addedVersions, ver)
-				}
-			}
-		}
-
-		// Sort for deterministic pairing.
-		sort.Strings(removedVersions)
-		sort.Strings(addedVersions)
-
-		// Pair removals with additions as Modified.
-		paired := len(removedVersions)
-		if len(addedVersions) < paired {
-			paired = len(addedVersions)
-		}
-		for i := 0; i < paired; i++ {
-			result.Modified = append(result.Modified, DiffEntry{
-				Name:            ref.Name,
-				Ecosystem:       ref.Ecosystem,
-				ManifestPath:    ref.ManifestPath,
-				ManifestKind:    ref.ManifestKind,
-				DependencyType:  ref.DependencyType,
-				FromRequirement: removedVersions[i],
-				ToRequirement:   addedVersions[i],
-			})
-		}
-		// Surplus additions.
-		for i := paired; i < len(addedVersions); i++ {
-			result.Added = append(result.Added, DiffEntry{
-				Name:           ref.Name,
-				Ecosystem:      ref.Ecosystem,
-				ManifestPath:   ref.ManifestPath,
-				ManifestKind:   ref.ManifestKind,
-				DependencyType: ref.DependencyType,
-				ToRequirement:  addedVersions[i],
-			})
-		}
-		// Surplus removals.
-		for i := paired; i < len(removedVersions); i++ {
-			result.Removed = append(result.Removed, DiffEntry{
-				Name:            ref.Name,
-				Ecosystem:       ref.Ecosystem,
-				ManifestPath:    ref.ManifestPath,
-				ManifestKind:    ref.ManifestKind,
-				DependencyType:  ref.DependencyType,
-				FromRequirement: removedVersions[i],
-			})
-		}
+		diffDependencyGroup(result, fromMulti[key], toList)
 	}
-
-	// Find removed (packages not in toMulti at all)
 	for key, fromList := range fromMulti {
 		if _, exists := toMulti[key]; !exists {
-			for _, d := range fromList {
-				result.Removed = append(result.Removed, DiffEntry{
-					Name:            d.Name,
-					Ecosystem:       d.Ecosystem,
-					ManifestPath:    d.ManifestPath,
-					ManifestKind:    d.ManifestKind,
-					DependencyType:  d.DependencyType,
-					FromRequirement: d.Requirement,
-				})
-			}
+			diffDependencyGroup(result, fromList, nil)
 		}
 	}
 
@@ -383,6 +266,80 @@ func computeDiffBy(fromDeps, toDeps []database.Dependency, by string) *DiffResul
 	sortDiffEntries(result.Removed)
 
 	return result
+}
+
+// diffDependencyGroup cancels matching declarations, then pairs the remaining
+// old and new declarations in sorted order before reporting surplus entries.
+func diffDependencyGroup(result *DiffResult, fromList, toList []database.Dependency) {
+	slices.SortFunc(fromList, compareDiffDependencies)
+	slices.SortFunc(toList, compareDiffDependencies)
+
+	var removed, added []database.Dependency
+	for len(fromList) > 0 && len(toList) > 0 {
+		switch order := compareDiffDeclarations(fromList[0], toList[0]); {
+		case order < 0:
+			removed = append(removed, fromList[0])
+			fromList = fromList[1:]
+		case order > 0:
+			added = append(added, toList[0])
+			toList = toList[1:]
+		default:
+			fromList = fromList[1:]
+			toList = toList[1:]
+		}
+	}
+	removed = append(removed, fromList...)
+	added = append(added, toList...)
+
+	paired := min(len(removed), len(added))
+	for i := range paired {
+		result.Modified = append(result.Modified, newDiffEntry(added[i], removed[i], added[i]))
+	}
+	for _, d := range added[paired:] {
+		result.Added = append(result.Added, newDiffEntry(d, database.Dependency{}, d))
+	}
+	for _, d := range removed[paired:] {
+		result.Removed = append(result.Removed, newDiffEntry(d, d, database.Dependency{}))
+	}
+}
+
+func newDiffEntry(metadata, from, to database.Dependency) DiffEntry {
+	return DiffEntry{
+		Name:            metadata.Name,
+		Ecosystem:       metadata.Ecosystem,
+		ManifestPath:    metadata.ManifestPath,
+		ManifestKind:    metadata.ManifestKind,
+		DependencyType:  metadata.DependencyType,
+		FromRequirement: from.Requirement,
+		ToRequirement:   to.Requirement,
+		FromSource:      from.Source,
+		ToSource:        to.Source,
+	}
+}
+
+func compareDiffDeclarations(a, b database.Dependency) int {
+	return cmp.Or(cmp.Compare(a.Requirement, b.Requirement), compareDiffSources(a.Source, b.Source))
+}
+
+func compareDiffDependencies(a, b database.Dependency) int {
+	return cmp.Or(
+		compareDiffDeclarations(a, b),
+		cmp.Compare(a.ManifestPath, b.ManifestPath),
+		cmp.Compare(a.Ecosystem, b.Ecosystem),
+		cmp.Compare(a.ManifestKind, b.ManifestKind),
+		cmp.Compare(a.DependencyType, b.DependencyType),
+	)
+}
+
+func compareDiffSources(a, b depsource.Source) int {
+	return cmp.Or(
+		cmp.Compare(a.Kind, b.Kind),
+		cmp.Compare(a.Target, b.Target),
+		cmp.Compare(a.Branch, b.Branch),
+		cmp.Compare(a.Tag, b.Tag),
+		cmp.Compare(a.Ref, b.Ref),
+		cmp.Compare(a.Rel, b.Rel),
+	)
 }
 
 type diffDepKey struct {
@@ -399,11 +356,18 @@ func diffDepKeyFor(d database.Dependency, by string) diffDepKey {
 }
 
 func sortDiffEntries(entries []DiffEntry) {
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].ManifestPath != entries[j].ManifestPath {
-			return entries[i].ManifestPath < entries[j].ManifestPath
-		}
-		return entries[i].Name < entries[j].Name
+	slices.SortFunc(entries, func(a, b DiffEntry) int {
+		return cmp.Or(
+			cmp.Compare(a.ManifestPath, b.ManifestPath),
+			cmp.Compare(a.Name, b.Name),
+			cmp.Compare(a.FromRequirement, b.FromRequirement),
+			cmp.Compare(a.ToRequirement, b.ToRequirement),
+			compareDiffSources(a.FromSource, b.FromSource),
+			compareDiffSources(a.ToSource, b.ToSource),
+			cmp.Compare(a.Ecosystem, b.Ecosystem),
+			cmp.Compare(a.ManifestKind, b.ManifestKind),
+			cmp.Compare(a.DependencyType, b.DependencyType),
+		)
 	})
 }
 
@@ -506,7 +470,9 @@ func outputDiffText(cmd *cobra.Command, result *DiffResult) error {
 		for _, e := range result.Added {
 			line := fmt.Sprintf("  %s %s", Green("+"), Green(e.Name))
 			if e.ToRequirement != "" {
-				line += fmt.Sprintf(" %s", e.ToRequirement)
+				line += " " + e.ToRequirement
+			} else if e.ToSource != (depsource.Source{}) {
+				line += " " + Sanitize(e.ToSource.String())
 			}
 			if e.DependencyType != "" && e.DependencyType != depTypeRuntime {
 				line += fmt.Sprintf(" [%s]", e.DependencyType)
@@ -520,7 +486,16 @@ func outputDiffText(cmd *cobra.Command, result *DiffResult) error {
 	if len(result.Modified) > 0 {
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), Bold("Modified:"))
 		for _, e := range result.Modified {
-			line := fmt.Sprintf("  %s %s %s -> %s", Yellow("~"), Yellow(e.Name), Dim(e.FromRequirement), e.ToRequirement)
+			change := fmt.Sprintf("%s -> %s", Dim(e.FromRequirement), e.ToRequirement)
+			if e.FromSource != e.ToSource {
+				sourceChange := fmt.Sprintf("%s -> %s", Dim(Sanitize(e.FromSource.String())), Sanitize(e.ToSource.String()))
+				if e.FromRequirement == e.ToRequirement {
+					change = sourceChange
+				} else {
+					change += " [" + sourceChange + "]"
+				}
+			}
+			line := fmt.Sprintf("  %s %s %s", Yellow("~"), Yellow(e.Name), change)
 			if e.DependencyType != "" && e.DependencyType != depTypeRuntime {
 				line += fmt.Sprintf(" [%s]", e.DependencyType)
 			}
@@ -535,7 +510,9 @@ func outputDiffText(cmd *cobra.Command, result *DiffResult) error {
 		for _, e := range result.Removed {
 			line := fmt.Sprintf("  %s %s", Red("-"), Red(e.Name))
 			if e.FromRequirement != "" {
-				line += fmt.Sprintf(" %s", e.FromRequirement)
+				line += " " + e.FromRequirement
+			} else if e.FromSource != (depsource.Source{}) {
+				line += " " + Sanitize(e.FromSource.String())
 			}
 			if e.DependencyType != "" && e.DependencyType != depTypeRuntime {
 				line += fmt.Sprintf(" [%s]", e.DependencyType)
