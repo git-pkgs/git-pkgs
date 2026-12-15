@@ -482,6 +482,64 @@ func writeFile(t *testing.T, repoDir, path, content string) {
 	}
 }
 
+func TestDiffCommandSourceChange(t *testing.T) {
+	repoDir := createTestRepo(t)
+	const manifest = "deno.json"
+	const oldContents = `{"imports":{"shared":"../old.ts","unchanged":"../same.ts"}}`
+	const newContents = `{"imports":{"shared":"../new.ts","unchanged":"../same.ts"}}`
+	const sourceChange = "[path ../old.ts -> path ../new.ts]"
+	addFileAndCommit(t, repoDir, manifest, oldContents, "Add Deno imports")
+	t.Chdir(repoDir)
+	writeFile(t, repoDir, manifest, newContents)
+
+	checkDiff := func(t *testing.T, args ...string) {
+		t.Helper()
+		text, _, err := runCmd(t, append([]string{"diff", "--color=never"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text, "~ shared "+sourceChange+" (deno.json)") || strings.Contains(text, "unchanged") {
+			t.Errorf("unexpected text diff:\n%s", text)
+		}
+
+		output, _, err := runCmd(t, append([]string{"diff", "--format=json"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Modified []struct {
+				Name       string            `json:"name"`
+				FromSource map[string]string `json:"from_source"`
+				ToSource   map[string]string `json:"to_source"`
+			} `json:"modified"`
+		}
+		if err := json.Unmarshal([]byte(output), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Modified) != 1 || result.Modified[0].Name != "shared" ||
+			result.Modified[0].FromSource["kind"] != "path" || result.Modified[0].FromSource["value"] != "../old.ts" ||
+			result.Modified[0].ToSource["kind"] != "path" || result.Modified[0].ToSource["value"] != "../new.ts" {
+			t.Errorf("unexpected JSON diff:\n%s", output)
+		}
+	}
+
+	t.Run("working tree", func(t *testing.T) { checkDiff(t) })
+	addFileAndCommit(t, repoDir, manifest, newContents, "Change Deno import source")
+	if _, _, err := runCmd(t, "init", "--no-hooks", "--force"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("indexed history", func(t *testing.T) { checkDiff(t, "HEAD~1..HEAD") })
+	for _, args := range [][]string{{"show", "HEAD"}, {"history", "shared"}} {
+		text, _, err := runCmd(t, append(args, "--color=never")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(text, sourceChange) {
+			t.Errorf("%v output lacks %q:\n%s", args, sourceChange, text)
+		}
+	}
+}
+
 func TestDiffCommand(t *testing.T) {
 	t.Run("clean working tree shows no changes", func(t *testing.T) {
 		repoDir := createTestRepo(t)
