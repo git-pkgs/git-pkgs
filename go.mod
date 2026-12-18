@@ -3,7 +3,7 @@ module github.com/git-pkgs/git-pkgs
 go 1.27
 
 require (
-	github.com/git-pkgs/archives v0.12.0
+	github.com/git-pkgs/archives v0.13.0
 	github.com/git-pkgs/artifacts v0.2.1
 	github.com/git-pkgs/changelog v0.3.0
 	github.com/git-pkgs/enrichment v0.7.5
