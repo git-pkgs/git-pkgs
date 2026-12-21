@@ -1053,6 +1053,9 @@ func licensePackagePURLForDependency(dep database.Dependency) string {
 	if versionedPURL != "" {
 		return packagePURLFromVersioned(versionedPURL)
 	}
+	if isOffRegistryPURL(dep.PURL) {
+		return ""
+	}
 	return purl.MakePURLString(dep.Ecosystem, dep.Name, "")
 }
 
