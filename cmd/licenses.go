@@ -151,7 +151,7 @@ func runLicenses(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	if opts.includeText {
-		warnUnresolvedLicenseTextTargets(cmd, targets)
+		warnUnresolvedLicenseTextTargets(cmd, targets, deps)
 	}
 
 	purls := licenseTargetPackagePURLs(targets)
@@ -447,8 +447,20 @@ func resolvedLicenseTargetDependencies(targets []licenseTarget) []database.Depen
 	return dependencies
 }
 
-func warnUnresolvedLicenseTextTargets(cmd *cobra.Command, targets []licenseTarget) {
-	skippedByManifest := make(map[string][]string)
+const (
+	licenseTextNoVersion   = "no resolved version (add a lockfile)"
+	licenseTextOffRegistry = "installed from Git or a tarball URL"
+)
+
+func warnUnresolvedLicenseTextTargets(cmd *cobra.Command, targets []licenseTarget, deps []database.Dependency) {
+	offRegistry := make(map[string]bool)
+	for _, dep := range deps {
+		if isOffRegistryPURL(dep.PURL) {
+			offRegistry[licenseDependencyLocation(dep)] = true
+		}
+	}
+	type skip struct{ manifest, reason string }
+	skipped := make(map[skip][]string)
 	for _, target := range targets {
 		if target.versionedPURL != "" {
 			continue
@@ -456,19 +468,28 @@ func warnUnresolvedLicenseTextTargets(cmd *cobra.Command, targets []licenseTarge
 		if !hasArtifactRegistry(target.dependency.Ecosystem) {
 			continue
 		}
-		manifest := target.dependency.ManifestPath
-		skippedByManifest[manifest] = append(skippedByManifest[manifest], target.dependency.Name)
+		key := skip{target.dependency.ManifestPath, licenseTextNoVersion}
+		if offRegistry[licenseDependencyLocation(target.dependency)] {
+			key.reason = licenseTextOffRegistry
+		}
+		skipped[key] = append(skipped[key], target.dependency.Name)
 	}
-	manifests := make([]string, 0, len(skippedByManifest))
-	for manifest := range skippedByManifest {
-		manifests = append(manifests, manifest)
+	keys := make([]skip, 0, len(skipped))
+	for key := range skipped {
+		keys = append(keys, key)
 	}
-	sort.Strings(manifests)
-	for _, manifest := range manifests {
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].manifest != keys[j].manifest {
+			return keys[i].manifest < keys[j].manifest
+		}
+		return keys[i].reason < keys[j].reason
+	})
+	for _, key := range keys {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-			"Warning: --license-text skipped %s from %s: no resolved version (add a lockfile)\n",
-			strings.Join(skippedByManifest[manifest], ", "),
-			manifest,
+			"Warning: --license-text skipped %s from %s: %s\n",
+			strings.Join(skipped[key], ", "),
+			key.manifest,
+			key.reason,
 		)
 	}
 }

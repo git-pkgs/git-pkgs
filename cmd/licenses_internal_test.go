@@ -531,8 +531,15 @@ func TestWarnUnresolvedLicenseTextTargets(t *testing.T) {
 		{dependency: database.Dependency{Name: "actions/checkout", Ecosystem: "github-actions", ManifestPath: ".github/workflows/ci.yml"}},
 		{dependency: database.Dependency{Name: "unavailable", Ecosystem: "unknown", ManifestPath: "unknown.lock"}},
 		{versionedPURL: "pkg:npm/example@1.0.0", dependency: database.Dependency{Name: "example", Ecosystem: "npm"}},
-	})
+		{dependency: database.Dependency{Name: "fork", Ecosystem: "npm", ManifestPath: "package.json"}},
+	}, []database.Dependency{{
+		Name: "fork", Ecosystem: "npm", ManifestPath: "package-lock.json", Requirement: "1.0.0",
+		PURL: "pkg:npm/fork@1.0.0?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Ffork.git%402222222222222222222222222222222222222222",
+	}})
 	got := output.String()
+	if !strings.Contains(got, "skipped fork from package.json: installed from Git or a tarball URL") {
+		t.Errorf("missing off-registry warning: %q", got)
+	}
 	if !strings.Contains(got, "skipped six, certifi from requirements.txt") {
 		t.Errorf("missing pypi warning: %q", got)
 	}
@@ -545,8 +552,8 @@ func TestWarnUnresolvedLicenseTextTargets(t *testing.T) {
 	if strings.Contains(got, "example") {
 		t.Errorf("resolved target should not warn: %q", got)
 	}
-	if n := strings.Count(got, "\n"); n != 2 {
-		t.Errorf("want two warning lines, got %d: %q", n, got)
+	if n := strings.Count(got, "\n"); n != 3 {
+		t.Errorf("want three warning lines, got %d: %q", n, got)
 	}
 }
 
