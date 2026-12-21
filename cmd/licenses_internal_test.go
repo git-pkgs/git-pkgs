@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -521,6 +522,67 @@ func TestSelectLicenseTargets(t *testing.T) {
 	}
 }
 
+func TestSelectLicenseTargetsOffRegistry(t *testing.T) {
+	const gitPURL = "pkg:npm/fork@1.0.0?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Ffork.git%402222222222222222222222222222222222222222"
+	declared := database.Dependency{
+		Name: "fork", Ecosystem: "npm", PURL: "pkg:npm/fork", Requirement: "github:owner/fork",
+		ManifestPath: "package.json", ManifestKind: manifestKindManifest,
+	}
+	fromGit := database.Dependency{
+		Name: "fork", Ecosystem: "npm", PURL: gitPURL, Requirement: "1.0.0",
+		ManifestPath: "package-lock.json", ManifestKind: manifestKindLockfile, Direct: true,
+	}
+	nested := database.Dependency{
+		Name: "fork", Ecosystem: "npm", PURL: "pkg:npm/fork@2.0.0", Requirement: "2.0.0",
+		ManifestPath: "package-lock.json", ManifestKind: manifestKindLockfile,
+	}
+	unversioned := fromGit
+	unversioned.Requirement = ""
+	unversioned.PURL = "pkg:npm/fork?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Ffork.git%402222222222222222222222222222222222222222"
+
+	for _, test := range []struct {
+		name string
+		deps []database.Dependency
+		want []licenseTarget
+	}{
+		{
+			name: "lockfile only",
+			deps: []database.Dependency{fromGit},
+			want: []licenseTarget{{dependency: fromGit, resolved: fromGit, offRegistry: true}},
+		},
+		{
+			name: "lockfile entry with no version",
+			deps: []database.Dependency{unversioned},
+			want: []licenseTarget{{dependency: unversioned, resolved: unversioned, offRegistry: true}},
+		},
+		{
+			name: "same-name registry package nested in the lockfile",
+			deps: []database.Dependency{declared, fromGit, nested},
+			want: []licenseTarget{
+				{dependency: declared, resolved: fromGit, offRegistry: true},
+				{
+					lookupPURL: "pkg:npm/fork", dependency: nested, resolved: nested,
+					versionedPURL: "pkg:npm/fork@2.0.0",
+				},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := selectLicenseTargets(test.deps, licenseDependenciesAll)
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("targets = %#v, want %#v", got, test.want)
+			}
+			if purls := licenseTargetPackagePURLs(got[:1]); len(purls) != 0 {
+				t.Fatalf("registry lookups for an off-registry target: %v", purls)
+			}
+			infos := buildLicenseInfos(nil, got[:1], nil, nil, licensePolicy{flagUnknown: true}).infos
+			if infos[0].PURL != got[0].resolved.PURL || !infos[0].Flagged {
+				t.Fatalf("info = %#v, want the stored PURL flagged as unknown", infos[0])
+			}
+		})
+	}
+}
+
 func TestWarnUnresolvedLicenseTextTargets(t *testing.T) {
 	var output bytes.Buffer
 	command := &cobra.Command{}
@@ -531,11 +593,8 @@ func TestWarnUnresolvedLicenseTextTargets(t *testing.T) {
 		{dependency: database.Dependency{Name: "actions/checkout", Ecosystem: "github-actions", ManifestPath: ".github/workflows/ci.yml"}},
 		{dependency: database.Dependency{Name: "unavailable", Ecosystem: "unknown", ManifestPath: "unknown.lock"}},
 		{versionedPURL: "pkg:npm/example@1.0.0", dependency: database.Dependency{Name: "example", Ecosystem: "npm"}},
-		{dependency: database.Dependency{Name: "fork", Ecosystem: "npm", ManifestPath: "package.json"}},
-	}, []database.Dependency{{
-		Name: "fork", Ecosystem: "npm", ManifestPath: "package-lock.json", Requirement: "1.0.0",
-		PURL: "pkg:npm/fork@1.0.0?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Ffork.git%402222222222222222222222222222222222222222",
-	}})
+		{offRegistry: true, dependency: database.Dependency{Name: "fork", Ecosystem: "npm", ManifestPath: "package.json"}},
+	})
 	got := output.String()
 	if !strings.Contains(got, "skipped fork from package.json: installed from Git or a tarball URL") {
 		t.Errorf("missing off-registry warning: %q", got)
