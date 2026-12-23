@@ -83,7 +83,7 @@ func TestBuildSBOM(t *testing.T) {
 	}
 	licenses := map[string]string{"pkg:npm/lodash@4.17.21": "MIT"}
 
-	doc := buildSBOM(components, licenses, "demo", "1.0.0", projectLicenses{}, true)
+	doc := buildSBOM(components, licenses, nil, "demo", "1.0.0", projectLicenses{}, true)
 
 	if len(doc.Packages) != 2 {
 		t.Fatalf("Packages = %d, want 2", len(doc.Packages))
@@ -140,7 +140,7 @@ func TestEncodeSBOMOccurrencePropertiesCycloneDX(t *testing.T) {
 		DependencyType: "runtime",
 	}
 	document := buildSBOM([]sbomComponent{{primary: dep, occurrences: []database.Dependency{dep}}},
-		nil, "demo", "1.0.0", projectLicenses{}, true)
+		nil, nil, "demo", "1.0.0", projectLicenses{}, true)
 
 	var jsonOutput bytes.Buffer
 	if err := sbom.Encode(&jsonOutput, document, sbom.FormatCycloneDXJSON); err != nil {
@@ -193,7 +193,7 @@ func TestBuildSBOMOmitsOccurrencePropertiesForSPDX(t *testing.T) {
 		DependencyType: "runtime",
 	}
 	document := buildSBOM([]sbomComponent{{primary: dep, occurrences: []database.Dependency{dep}}},
-		nil, "demo", "1.0.0", projectLicenses{}, false)
+		nil, nil, "demo", "1.0.0", projectLicenses{}, false)
 
 	if len(document.Packages) != 1 || len(document.Packages[0].Properties) != 0 {
 		t.Fatalf("SPDX package properties = %+v, want none", document.Packages)
@@ -204,6 +204,29 @@ func TestBuildSBOMOmitsOccurrencePropertiesForSPDX(t *testing.T) {
 	}
 	if strings.Contains(output.String(), "git-pkgs:occurrence") {
 		t.Fatalf("SPDX output contains CycloneDX occurrence properties:\n%s", output.String())
+	}
+}
+
+func TestSBOMCommandIncludesCompactLockfileDependencies(t *testing.T) {
+	repoDir := t.TempDir()
+	repository, err := gitgo.PlainInit(repoDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	commitSBOMFile(t, repository, repoDir, "package.json",
+		`{"name":"example","version":"1.0.0","dependencies":{"is-odd":"^3.0.1"}}`, "add manifest")
+	commitSBOMFile(t, repository, repoDir, "package-lock.json",
+		`{"name":"example","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"example","version":"1.0.0","dependencies":{"is-odd":"^3.0.1"}},"node_modules/is-odd":{"version":"3.0.1","dependencies":{"is-number":"^6.0.0"}},"node_modules/is-number":{"version":"6.0.0"}}}`, "add compact lockfile")
+
+	document := runSBOMCommandForTest(t, repoDir)
+	var purls []string
+	for _, pkg := range document.Packages {
+		purls = append(purls, pkg.PURL())
+	}
+	slices.Sort(purls)
+	want := []string{"pkg:npm/is-number@6.0.0", "pkg:npm/is-odd@3.0.1"}
+	if !slices.Equal(purls, want) {
+		t.Fatalf("SBOM PURLs = %v, want %v", purls, want)
 	}
 }
 
@@ -456,7 +479,7 @@ func TestProjectLicenseAtRevision(t *testing.T) {
 		t.Fatalf("OpenRepository: %v", err)
 	}
 
-	got, warnings, err := projectLicensesAtRevision(repo, first.String())
+	got, warnings, err := projectLicensesAtRevision(repo, nil, first.String(), "")
 	if err != nil {
 		t.Fatalf("projectLicensesAtRevision(first): %v", err)
 	}
@@ -467,7 +490,7 @@ func TestProjectLicenseAtRevision(t *testing.T) {
 		t.Fatalf("first revision licenses = %+v, want MIT", got)
 	}
 
-	got, warnings, err = projectLicensesAtRevision(repo, "HEAD")
+	got, warnings, err = projectLicensesAtRevision(repo, nil, "HEAD", "")
 	if err != nil {
 		t.Fatalf("projectLicensesAtRevision(HEAD): %v", err)
 	}
@@ -532,7 +555,7 @@ license-file = "LICENSE.custom"
 		t.Fatalf("OpenRepository: %v", err)
 	}
 
-	licenses, warnings, err := projectLicensesAtRevision(repo, manifestRevision.String())
+	licenses, warnings, err := projectLicensesAtRevision(repo, nil, manifestRevision.String(), "")
 	if err != nil {
 		t.Fatalf("projectLicensesAtRevision: %v", err)
 	}
@@ -563,7 +586,7 @@ license-file = "LICENSE.missing"
 	if err != nil {
 		t.Fatalf("OpenRepository: %v", err)
 	}
-	licenses, warnings, err := projectLicensesAtRevision(repo, "HEAD")
+	licenses, warnings, err := projectLicensesAtRevision(repo, nil, "HEAD", "")
 	if err != nil {
 		t.Fatalf("projectLicensesAtRevision: %v", err)
 	}
@@ -593,7 +616,7 @@ license-file = "LICENSE.custom"
 	if err != nil {
 		t.Fatalf("OpenRepository: %v", err)
 	}
-	licenses, warnings, err := projectLicensesAtRevision(repo, "HEAD")
+	licenses, warnings, err := projectLicensesAtRevision(repo, nil, "HEAD", "")
 	if err != nil {
 		t.Fatalf("projectLicensesAtRevision: %v", err)
 	}
@@ -615,7 +638,7 @@ func testRootLicenses() (*sbom.SBOM, projectLicenses) {
 			Text: "Custom file terms\n",
 		}},
 	}
-	document := buildSBOM(nil, nil, "demo", "1.0.0", licenses, true)
+	document := buildSBOM(nil, nil, nil, "demo", "1.0.0", licenses, true)
 	return document, licenses
 }
 
@@ -916,15 +939,15 @@ func TestEnrichLicensesUsesVersionMetadata(t *testing.T) {
 					ManifestKind: manifestKindLockfile,
 				},
 			}
-			licenses, fallbacks, err := enrichLicenses(nil, deps)
+			enriched, err := enrichSBOMPackages(nil, deps)
 			if err != nil {
 				t.Fatalf("enrich licenses: %v", err)
 			}
-			if got := licenses["pkg:npm/ua-parser-js@1.0.41"]; got != tt.wantLicense {
+			if got := enriched.licenses["pkg:npm/ua-parser-js@1.0.41"]; got != tt.wantLicense {
 				t.Fatalf("license = %q, want %q", got, tt.wantLicense)
 			}
-			if fallbacks != tt.wantFallbacks {
-				t.Fatalf("package fallbacks = %d, want %d", fallbacks, tt.wantFallbacks)
+			if enriched.packageFallbacks != tt.wantFallbacks {
+				t.Fatalf("package fallbacks = %d, want %d", enriched.packageFallbacks, tt.wantFallbacks)
 			}
 			if client.bulkLookupCalls != 1 || client.getVersionCalls != 1 {
 				t.Fatalf("enrichment calls: BulkLookup=%d GetVersion=%d, want 1 each",
@@ -953,6 +976,52 @@ func TestSBOMFormat(t *testing.T) {
 		}
 		if !tt.wantErr && got != tt.want {
 			t.Errorf("sbomFormat(%s,%s) = %d, want %d", tt.typ, tt.fmt, got, tt.want)
+		}
+	}
+}
+
+func TestProjectLicenseAtRevisionDropsSpecialValues(t *testing.T) {
+	repoDir := t.TempDir()
+	repository, err := gitgo.PlainInit(repoDir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	commitSBOMFile(t, repository, repoDir, "package.json", `{
+  "name": "demo",
+  "version": "1.0.0",
+  "license": "MIT"
+}`, "add package manifest")
+	commitSBOMFile(t, repository, repoDir, "composer.json", `{
+  "name": "acme/demo",
+  "license": "NOASSERTION"
+}`, "add composer manifest")
+
+	repo, err := gitpkg.OpenRepository(repoDir)
+	if err != nil {
+		t.Fatalf("OpenRepository: %v", err)
+	}
+	got, _, err := projectLicensesAtRevision(repo, nil, "HEAD", "")
+	if err != nil {
+		t.Fatalf("projectLicensesAtRevision: %v", err)
+	}
+	if got.Expression != "MIT" {
+		t.Fatalf("licenses = %+v, want MIT", got)
+	}
+}
+
+func TestNormalizeProjectLicensesSpecialValues(t *testing.T) {
+	tests := []struct {
+		values []string
+		want   string
+	}{
+		{[]string{"MIT", "NOASSERTION"}, "MIT"},
+		{[]string{"NONE", "MIT OR Apache-2.0", "BSD-3-Clause"}, "BSD-3-Clause AND (MIT OR Apache-2.0)"},
+		{[]string{"NOASSERTION"}, "NOASSERTION"},
+		{[]string{"NONE", "NOASSERTION"}, "NOASSERTION"},
+	}
+	for _, test := range tests {
+		if got := normalizeProjectLicenses(test.values).Expression; got != test.want {
+			t.Errorf("normalizeProjectLicenses(%q).Expression = %q, want %q", test.values, got, test.want)
 		}
 	}
 }

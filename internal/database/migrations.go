@@ -8,7 +8,7 @@ import (
 
 const (
 	oldestSchemaVersion            = 5
-	indexVersionIntroducedAtSchema = 16
+	indexVersionIntroducedAtSchema = 19
 	initialIndexVersion            = 1
 	rebuildRequiredIndexVersion    = 2_147_483_647
 	migrationBusyTimeoutMS         = 60_000
@@ -49,6 +49,10 @@ var schemaMigrations = map[int]schemaMigration{
 	13: migrateSchema13To14,
 	14: migrateSchema14To15,
 	15: migrateSchema15To16,
+	16: migrateSchema16To17,
+	// Schema 18 changed manifest ecosystem attribution without changing tables.
+	17: func(context.Context, *sql.Conn) error { return nil },
+	18: migrateSchema18To19,
 }
 
 // UpgradeSchema applies all pending schema migrations in one transaction.
@@ -124,12 +128,10 @@ func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
 		result.ToSchemaVersion = currentVersion
 	}
 
-	if startingVersion >= indexVersionIntroducedAtSchema &&
-		IndexVersion == initialIndexVersion &&
-		currentIndexVersion == 0 {
-		currentIndexVersion = IndexVersion
-	} else if startingVersion < SchemaVersion && currentIndexVersion == 0 {
+	if startingVersion < indexVersionIntroducedAtSchema {
 		currentIndexVersion = rebuildRequiredIndexVersion
+	} else if IndexVersion == initialIndexVersion && currentIndexVersion == 0 {
+		currentIndexVersion = IndexVersion
 	}
 	if currentIndexVersion != result.ToIndexVersion {
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", currentIndexVersion)); err != nil {
@@ -274,6 +276,22 @@ func migrateSchema15To16(ctx context.Context, conn *sql.Conn) error {
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_manifest_licenses_unique ON manifest_licenses(commit_id, manifest_id)",
 		"CREATE INDEX IF NOT EXISTS idx_manifest_licenses_manifest ON manifest_licenses(manifest_id)",
 	)
+}
+
+func migrateSchema16To17(ctx context.Context, conn *sql.Conn) error {
+	if err := addColumn(ctx, conn, "packages", "repository_parent", migrationTypeText); err != nil {
+		return err
+	}
+	return addColumn(ctx, conn, "packages", "repository_parent_synced_at", "DATETIME")
+}
+
+func migrateSchema18To19(ctx context.Context, conn *sql.Conn) error {
+	for _, column := range []string{"source", "previous_source"} {
+		if err := addColumn(ctx, conn, "dependency_changes", column, migrationTypeText); err != nil {
+			return err
+		}
+	}
+	return addColumn(ctx, conn, "dependency_snapshots", "source", migrationTypeText)
 }
 
 func execMigrationStatements(ctx context.Context, conn *sql.Conn, statements ...string) error {

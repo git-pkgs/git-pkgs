@@ -1,0 +1,56 @@
+package cmd
+
+import (
+	"testing"
+
+	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
+)
+
+func TestGroupHistoryEntriesBySourceChange(t *testing.T) {
+	before := depsource.Source{Kind: "path", Target: "./before"}
+	after := depsource.Source{Kind: "path", Target: "./after"}
+	other := depsource.Source{Kind: "path", Target: "./other"}
+	manifest := database.HistoryEntry{
+		SHA: "abc123", Name: "shared", ChangeType: changeTypeModified,
+		PreviousSource: before, Source: after,
+		ManifestKind: manifestKindManifest, Requirement: "^1.0.0",
+	}
+	lockfile := manifest
+	lockfile.ManifestKind = manifestKindLockfile
+	lockfile.Requirement = "1.2.0"
+	differentOrigin := manifest
+	differentOrigin.PreviousSource = other
+	differentTarget := manifest
+	differentTarget.Source = other
+
+	groups := groupHistoryEntries([]database.HistoryEntry{manifest, differentOrigin, differentTarget, lockfile})
+	if len(groups) != 3 {
+		t.Fatalf("got %d history groups, want 3", len(groups))
+	}
+	for i, want := range []database.HistoryEntry{manifest, differentOrigin, differentTarget} {
+		if groups[i].PreviousSource != want.PreviousSource || groups[i].Source != want.Source {
+			t.Errorf("group %d: got %v -> %v, want %v -> %v", i, groups[i].PreviousSource, groups[i].Source, want.PreviousSource, want.Source)
+		}
+	}
+	if groups[0].ManifestRequirement != manifest.Requirement || groups[0].LockfileRequirement != lockfile.Requirement {
+		t.Errorf("equivalent manifest and lockfile requirements were not grouped: %+v", groups[0])
+	}
+}
+
+func TestGroupHistoryEntriesWithoutSourceChange(t *testing.T) {
+	source := depsource.Source{Kind: "path", Target: "./shared"}
+	manifest := database.HistoryEntry{
+		SHA: "abc123", Name: "shared", ChangeType: changeTypeModified,
+		PreviousSource: source, Source: source,
+		ManifestKind: manifestKindManifest, Requirement: "^2.0.0",
+	}
+	lockfile := database.HistoryEntry{
+		SHA: "abc123", Name: "shared", ChangeType: changeTypeModified,
+		ManifestKind: manifestKindLockfile, Requirement: "2.1.0",
+	}
+	groups := groupHistoryEntries([]database.HistoryEntry{lockfile, manifest})
+	if len(groups) != 1 || formatRequirement(groups[0]) != "^2.0.0 (2.1.0)" {
+		t.Errorf("version update should combine the constraint and resolved version: %+v", groups)
+	}
+}

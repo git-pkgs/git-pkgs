@@ -361,3 +361,28 @@ func gitBranch(t *testing.T, repoDir, name string) {
 		t.Fatalf("creating branch failed: %v", err)
 	}
 }
+
+func TestUpgradeInShallowCheckout(t *testing.T) {
+	source := createTestRepo(t)
+	addFileAndCommit(t, source, "package.json", packageJSON, "Add manifest")
+	addFileAndCommit(t, source, "README", "example", "Keep dependencies unchanged")
+
+	dir := createTestRepo(t)
+	for _, args := range [][]string{{"fetch", "--depth=1", source, "main"}, {"checkout", "-B", "main", "FETCH_HEAD"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	defer chdir(t, dir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	setTestDatabaseSchemaVersion(t, filepath.Join(dir, ".git", "pkgs.sqlite3"), 17)
+	stdout, _, err := runCmd(t, "list", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "express") {
+		t.Fatalf("missing dependency at shallow boundary: %s", stdout)
+	}
+}

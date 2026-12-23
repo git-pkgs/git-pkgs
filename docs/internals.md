@@ -129,6 +129,13 @@ Several commands need the full dependency set at a specific commit. The algorith
 This is handled by `GetDependenciesAtRef` and related methods in `internal/database/queries.go`.
 Manifest licenses use the same branch positions to select the latest license
 event for each manifest path at or before the requested commit.
+SBOM root licenses read these indexed declarations for root-level package
+manifests. Each declaration is reused only when its source manifest blob matches
+the requested revision; missing or changed manifests are parsed from that
+revision's tree. This fallback covers databases created before schema version
+16 that have no `manifest_licenses` table, partial indexing, and on-demand
+snapshots without license events. Declared license-file text is always
+read from the requested revision, not from the license event's commit.
 
 ## Git Hooks
 
@@ -172,7 +179,7 @@ The `outdated`, `freshness`, `deprecated`, `funding`, `maintainers`, `health`, `
 
 By default, a hybrid approach routes requests based on PURL qualifiers: packages with a `repository_url` qualifier (indicating a private registry) go directly to that registry, while public packages go through ecosyste.ms. Set `git config pkgs.direct true` or `GIT_PKGS_DIRECT=1` to skip ecosyste.ms and query all registries directly.
 
-Data is cached in the `packages` and `versions` tables with a 24-hour TTL. The `version_lists` table records when a complete package version history was fetched. The `packages` table stores provenance: `repository_url` (the registry queried) and `source` (ecosystems or registries). The `funding` command stores package funding links in `packages`, the `maintainers` command stores package maintainer lists in `packages`, the `health` command stores package maintenance health signals in `packages`, and the `deprecated` command uses the `versions` cache and fetches exact-version status from registries when cached deprecation metadata is missing.
+Data is cached in the `packages` and `versions` tables with a 24-hour TTL. The `version_lists` table records when a complete package version history was fetched. The `packages` table stores provenance: `repository_url` (the registry queried) and `source` (ecosystems or registries). The `funding` command stores package funding links in `packages`, the `maintainers` command stores package maintainer lists in `packages`, the `sbom` command stores declared repository parents in `packages` for CycloneDX pedigree ancestors, the `health` command stores package maintenance health signals in `packages`, and the `deprecated` command uses the `versions` cache and fetches exact-version status from registries when cached deprecation metadata is missing.
 
 The `licenses --drift` check reads per-version license data from the `versions` cache and falls back to enrichment version lookups for uncached installed versions. `licenses --offline` disables enrichment requests and permits cached package and version metadata past the normal TTL. It returns an error when required metadata is absent from the cache. `integrity --registry` stores exact-version hashes with their own freshness timestamp. `freshness` and dated `outdated` checks reuse version metadata only when a separately tracked complete version-list fetch is fresh.
 

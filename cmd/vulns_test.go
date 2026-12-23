@@ -268,9 +268,35 @@ func TestBuildOSVQueriesUsesCurrentAPIMapping(t *testing.T) {
 		t.Errorf("Maven request name = %q, want org.apache.commons:commons-text", got)
 	}
 	if len(skipped) != 2 ||
-		skipped[0].reason != osvSkipUnrepresentablePURL || skipped[0].dependency.Name != "apple.swift-argument-parser" ||
+		skipped[0].reason != osvSkipUnsupportedIdentity || skipped[0].dependency.Name != "apple.swift-argument-parser" ||
 		skipped[1].reason != osvSkipUnsupportedEcosystem || skipped[1].dependency.Ecosystem != "cocoapods" {
 		t.Fatalf("skipped = %#v, want Swift registry identity then CocoaPods dependency", skipped)
+	}
+}
+
+func TestHasOSVPackageIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  bool
+	}{
+		{"pkg:swift/apple/swift-argument-parser@1.0.0", false},
+		{"pkg:swift/Apple/Swift-NIO@2.0.0", false},
+		{"pkg:swift/github.com/apple/swift-nio@2.0.0", true},
+		{"pkg:swift/git.example.com/group/subgroup/package@1.0.0", true},
+		{"pkg:npm/lodash@4.17.21", true},
+	} {
+		t.Run(tt.input, func(t *testing.T) {
+			p, err := purl.Parse(tt.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := hasOSVPackageIdentity(p); got != tt.want {
+				t.Errorf("hasOSVPackageIdentity(%q) = %t, want %t", tt.input, got, tt.want)
+			}
+		})
+	}
+	if hasOSVPackageIdentity(nil) {
+		t.Fatal("nil PURL accepted for OSV")
 	}
 }
 
@@ -424,24 +450,26 @@ func TestGetVulnsAtCommitAppliesEcosystemConfig(t *testing.T) {
 	}
 	snapshots := []database.SnapshotInfo{
 		{
-			ManifestPath:   "package-lock.json",
-			Kind:           "lockfile",
-			Name:           "foo",
-			Ecosystem:      "npm",
-			PURL:           "pkg:npm/foo@1.0.0",
-			Requirement:    "1.0.0",
-			DependencyType: "runtime",
-			Integrity:      "sha512-test",
+			ManifestPath:      "package-lock.json",
+			Kind:              "lockfile",
+			Name:              "foo",
+			Ecosystem:         "npm",
+			ManifestEcosystem: "npm",
+			PURL:              "pkg:npm/foo@1.0.0",
+			Requirement:       "1.0.0",
+			DependencyType:    "runtime",
+			Integrity:         "sha512-test",
 		},
 		{
-			ManifestPath:   "Gemfile.lock",
-			Kind:           "lockfile",
-			Name:           "bar",
-			Ecosystem:      "rubygems",
-			PURL:           "pkg:gem/bar@1.0.0",
-			Requirement:    "1.0.0",
-			DependencyType: "runtime",
-			Integrity:      "sha256-test",
+			ManifestPath:      "Gemfile.lock",
+			Kind:              "lockfile",
+			Name:              "bar",
+			Ecosystem:         "rubygems",
+			ManifestEcosystem: "rubygems",
+			PURL:              "pkg:gem/bar@1.0.0",
+			Requirement:       "1.0.0",
+			DependencyType:    "runtime",
+			Integrity:         "sha256-test",
 		},
 	}
 	if err := db.StoreSnapshot(branch.ID, commit, snapshots); err != nil {
@@ -467,7 +495,7 @@ func TestGetVulnsAtCommitAppliesEcosystemConfig(t *testing.T) {
 		t.Fatalf("InsertVulnerabilityPackage: %v", err)
 	}
 
-	unfiltered, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", config.NewEcosystemFilter(nil, nil))
+	unfiltered, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", config.NewEcosystemFilter(nil, nil), nil)
 	if err != nil {
 		t.Fatalf("getVulnsAtCommit without filter: %v", err)
 	}
@@ -476,7 +504,7 @@ func TestGetVulnsAtCommitAppliesEcosystemConfig(t *testing.T) {
 	}
 
 	filter := config.NewEcosystemFilter(nil, []string{"npm"})
-	results, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", filter)
+	results, err := getVulnsAtCommit(db, branch.ID, commitSHA, "", filter, nil)
 	if err != nil {
 		t.Fatalf("getVulnsAtCommit: %v", err)
 	}

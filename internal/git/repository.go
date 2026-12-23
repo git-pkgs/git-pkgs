@@ -1,6 +1,7 @@
 package git
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,7 +10,7 @@ import (
 	"sync"
 
 	"github.com/git-pkgs/git-pkgs/internal/config"
-	"github.com/git-pkgs/git-pkgs/internal/mailmap"
+	"github.com/git-pkgs/mailmap"
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
@@ -71,8 +72,14 @@ func OpenRepository(path string) (*Repository, error) {
 			cache.NewObjectLRUDefault(),
 			filesystem.Options{AlternatesFS: osfs.New(root)},
 		)
-		if reopened, rerr := git.Open(s, wt.Filesystem); rerr == nil {
+		reopened, rerr := git.Open(s, wt.Filesystem)
+		switch {
+		case rerr == nil:
 			repo = reopened
+		case isUnsupportedFormat(rerr):
+			// In a linked worktree only the common dir has the config, so
+			// this is the first open that checks extensions.
+			return nil, fmt.Errorf("opening repository: %w", rerr)
 		}
 	}
 
@@ -81,6 +88,12 @@ func OpenRepository(path string) (*Repository, error) {
 		gitDir:  gitDir,
 		workDir: workDir,
 	}, nil
+}
+
+func isUnsupportedFormat(err error) bool {
+	return errors.Is(err, git.ErrUnknownExtension) ||
+		errors.Is(err, git.ErrUnsupportedExtensionRepositoryFormatVersion) ||
+		errors.Is(err, git.ErrUnsupportedRepositoryFormatVersion)
 }
 
 func (r *Repository) DatabasePath() string {
@@ -147,6 +160,10 @@ func (r *Repository) ResolveRevision(rev string) (*plumbing.Hash, error) {
 
 func (r *Repository) CommitObject(hash plumbing.Hash) (*object.Commit, error) {
 	return r.repo.CommitObject(hash)
+}
+
+func (r *Repository) ShallowCommits() ([]plumbing.Hash, error) {
+	return r.repo.Storer.Shallow()
 }
 
 // Tags returns a map of commit SHA to tag names for all tags in the repository.

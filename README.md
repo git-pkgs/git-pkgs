@@ -108,7 +108,10 @@ git pkgs list
 git pkgs list --commit=abc123
 git pkgs list --ecosystem=rubygems
 git pkgs list --manifest=Gemfile
+git pkgs list --format=json --purl=minimal
 ```
+
+Use `--purl=minimal` with JSON output to emit package URLs without versions, qualifiers, or subpaths for registry lookups. The default `--purl=full` preserves the stored package URLs.
 
 Example output:
 ```
@@ -261,6 +264,7 @@ Shows dependencies sorted by how long since they were last changed in your repo.
 git pkgs freshness                  # average days behind latest releases
 git pkgs freshness --limit=20       # show more lagging dependencies
 git pkgs freshness --ecosystem=npm  # filter by ecosystem
+git pkgs freshness --lockfile=uv.lock  # read an untracked lockfile instead of the repository
 ```
 
 Compares installed versions with registry release dates to report average days behind latest and the dependencies with the largest release-date lag.
@@ -273,6 +277,7 @@ git pkgs outdated --major       # only major version updates
 git pkgs outdated --minor       # minor and major updates (skip patch)
 git pkgs outdated --at v2.0     # what was outdated when we released v2.0?
 git pkgs outdated --at 2024-03-01  # what was outdated on this date?
+git pkgs outdated --lockfile=poetry.lock  # read an untracked lockfile instead of the repository
 ```
 
 Checks package registries (via [ecosyste.ms](https://packages.ecosyste.ms/)) to find dependencies with newer versions available. Major updates are shown in red, minor in yellow, patch in cyan.
@@ -296,6 +301,7 @@ git pkgs funding                # show dependencies with funding links
 git pkgs funding --missing      # show dependencies without funding links
 git pkgs funding --ecosystem=npm
 git pkgs funding --format=json
+git pkgs funding --lockfile=Cargo.lock  # read an untracked lockfile instead of the repository
 ```
 
 Checks ecosyste.ms package metadata for funding links so you can see which dependencies publish sponsorship information and which ones do not.
@@ -320,7 +326,7 @@ git pkgs health --all           # include transitive lockfile dependencies
 git pkgs health --format=json
 ```
 
-Scores dependency maintenance health from ecosyste.ms package metadata, including maintainer count and usage signals. Scores start at 100 and drop for missing maintainer data, a single maintainer, a small maintainer team, low dependent usage, missing usage data, and missing download data. `--threshold` controls both which dependencies are displayed and the `at_risk_dependencies` summary count. Results are sorted from lowest score to highest.
+Scores dependency maintenance health from ecosyste.ms package metadata, including maintainer count and usage signals. Scores start at 100 and drop for a single maintainer, a small maintainer team, low or no dependent usage, and no downloads. Inputs ecosyste.ms has no data for, such as download counts on registries that don't publish them, don't lower the score: they show up in the signals as unknown and are counted in `unknown_inputs` in the JSON output. A dependency with no maintainer, download or dependent data at all isn't scored; it's counted in `unresolved_package_data` instead. `--threshold` controls both which dependencies are displayed and the `at_risk_dependencies` summary count. Results are sorted from lowest score to highest.
 
 ### Check provenance metadata
 
@@ -339,11 +345,14 @@ Checks exact installed versions for registry attestation metadata. Verified trus
 git pkgs changelog lodash -e npm --from 4.17.20 --to 4.17.21
 git pkgs changelog lodash -e npm --from 4.17.20 --to 4.17.21 --format json
 git pkgs changelog pkg:cargo/serde --from 1.0.0 --to 1.0.200
-git pkgs changelog express -e npm   # all entries up to latest
+git pkgs changelog express -e npm   # installed version to latest
+git pkgs changelog express -e npm --from=  # all entries up to latest
 ```
 
 Fetches the upstream changelog for a package and shows entries between two versions. Uses [ecosyste.ms](https://packages.ecosyste.ms/) to find the repository and changelog file, then parses it with [git-pkgs/changelog](https://github.com/git-pkgs/changelog). Supports GitHub and GitLab repositories.
 Text output remains the default; use `--format json` for package metadata and structured per-version entries.
+
+When `--from` is omitted, a versioned PURL supplies the lower bound; otherwise the command infers the unique resolved version at HEAD. Multiple installed versions produce an error listing their versions and manifests so you can choose `--from` explicitly. If the package has no resolved installed version, or the command runs outside a Git repository, the lower bound remains open. An explicit `--from` always takes precedence; `--from=` requests an open lower bound.
 
 ### Manage dependencies
 
@@ -440,7 +449,10 @@ git pkgs vulns v1.0.0           # scan at a tag, branch, or commit
 git pkgs vulns -s high          # only critical and high severity
 git pkgs vulns -e npm           # filter by ecosystem
 git pkgs vulns -f sarif         # output for GitHub code scanning
+git pkgs vulns scan --lockfile=poetry.lock  # scan an untracked lockfile
 ```
+
+`vulns scan`, `outdated`, `freshness` and `funding` accept `--lockfile <path>` to read a lockfile directly, without git history or the index. This suits projects that deliberately leave their lockfile untracked. The file must keep its standard name (`poetry.lock`, `package-lock.json`, `go.mod`, ...). History features such as blame and exposure do not apply, and `vulns scan --lockfile` always queries OSV live.
 
 Subcommands for historical analysis:
 
@@ -491,9 +503,12 @@ git pkgs sbom                      # CycloneDX JSON (default)
 git pkgs sbom --type spdx          # SPDX JSON
 git pkgs sbom -f xml               # XML instead of JSON
 git pkgs sbom --name my-project    # custom project name
+git pkgs sbom --purl=minimal       # base package URLs for registry lookups
 ```
 
-Includes package URLs (purls), versions, and licenses (fetched from registries). CycloneDX output also includes each component's manifest path, declared requirement, and dependency type as occurrence properties. SPDX output omits occurrence metadata because SPDX 2.3 has no package-properties field. Use `--skip-enrichment` to omit license lookups.
+Includes package URLs (purls), versions, and licenses (fetched from registries). CycloneDX output also includes each component's manifest path, declared requirement, and dependency type as occurrence properties. SPDX output omits occurrence metadata because SPDX 2.3 has no package-properties field. When a component's source repository is a declared fork on GitHub or Bitbucket, CycloneDX output lists the upstream repository under `pedigree.ancestors`, such as `pkg:github/d3/d3` for `@plotly/d3`, without inferring an upstream package or version. Use `--skip-enrichment` to omit license and ancestry lookups.
+
+`--purl=minimal` emits base package URLs for dependencies while preserving component versions, references, and enrichment. The default is `--purl=full`.
 
 ### Diff between commits or working tree
 
@@ -721,14 +736,14 @@ Enable tab completion for commands:
 
 ```bash
 # Bash: add to ~/.bashrc
-eval "$(git pkgs completions bash)"
+eval "$(git pkgs completion bash)"
 
-# Zsh: add to ~/.zshrc
-eval "$(git pkgs completions zsh)"
-
-# Or auto-install to standard completion directories
-git pkgs completions install
+# Zsh: add to ~/.zshrc after compinit
+source <(git pkgs completion zsh)
 ```
+
+The Zsh script completes both `git-pkgs` and `git pkgs`. Source it at shell startup
+so Git's own Zsh completion can find the `git pkgs` completion function.
 
 ### Aliases
 
@@ -837,6 +852,8 @@ Actions, Bazel, Cargo, CocoaPods, Composer, Go, Hex, Maven, npm, NuGet, Pub, PyP
 
 Bug reports, feature requests, and pull requests are welcome. If you're unsure about a change, open an issue first to discuss it.
 
+Run tests with `go test -race ./...`. For local linting, install a [golangci-lint v2.14.0 release binary](https://github.com/golangci/golangci-lint/releases/tag/v2.14.0) and run `golangci-lint run ./...`. CI uses the same version and `.golangci.yml` configuration.
+
 ## License
 
-MIT
+[MIT](LICENSE).

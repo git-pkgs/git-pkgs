@@ -3,9 +3,11 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 )
 
 const (
+	swiftPURLType            = "swift"
 	vulnsSyncTimeout         = 5 * time.Minute
 	vulnsQueryTimeout        = 120 * time.Second
 	vulnsShowTimeout         = 30 * time.Second
@@ -39,6 +42,8 @@ const (
 
 var severityOrder = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
 
+var ErrVulnerabilityPolicy = errors.New("vulnerability policy failed")
+
 type osvQuery struct {
 	dependency  database.Dependency
 	purl        *purl.PURL
@@ -49,7 +54,7 @@ type osvSkipReason uint8
 
 const (
 	osvSkipUnsupportedEcosystem osvSkipReason = iota
-	osvSkipUnrepresentablePURL
+	osvSkipUnsupportedIdentity
 )
 
 type skippedOSVDependency struct {
@@ -69,8 +74,8 @@ func buildOSVQueries(deps []database.Dependency, includeVersion bool) (queries [
 		}
 
 		packagePURL := purl.MakePURL(dep.Ecosystem, dep.Name, version)
-		if packagePURL == nil {
-			skipped = append(skipped, skippedOSVDependency{dependency: dep, reason: osvSkipUnrepresentablePURL})
+		if !hasOSVPackageIdentity(packagePURL) {
+			skipped = append(skipped, skippedOSVDependency{dependency: dep, reason: osvSkipUnsupportedIdentity})
 			continue
 		}
 		osvEcosystem, supported, overrideType := osvEcosystemForPURLType(packagePURL.Type)
@@ -92,6 +97,15 @@ func buildOSVQueries(deps []database.Dependency, includeVersion bool) (queries [
 		})
 	}
 	return queries, skipped
+}
+
+func hasOSVPackageIdentity(p *purl.PURL) bool {
+	if p == nil {
+		return false
+	}
+	// SwiftURL advisories use source coordinates, not registry scopes.
+	host, _, _ := strings.Cut(p.Namespace, "/")
+	return p.Type != swiftPURLType || strings.Contains(host, ".")
 }
 
 // osvEcosystemForPURLType maps PURL types to names accepted by OSV's query API.
@@ -131,7 +145,7 @@ func osvEcosystemForPURLType(purlType string) (string, bool, bool) {
 		return "Pub", true, false
 	case "pypi":
 		return "PyPI", true, false
-	case "swift":
+	case swiftPURLType:
 		return "SwiftURL", true, true
 	default:
 		return "", false, false
@@ -139,18 +153,18 @@ func osvEcosystemForPURLType(purlType string) (string, bool, bool) {
 }
 
 func reportSkippedOSVDependencies(w io.Writer, skipped []skippedOSVDependency) {
-	var unsupported, unrepresentable []database.Dependency
+	var unsupported, unsupportedIdentities []database.Dependency
 	for _, item := range skipped {
 		switch item.reason {
 		case osvSkipUnsupportedEcosystem:
 			unsupported = append(unsupported, item.dependency)
-		case osvSkipUnrepresentablePURL:
-			unrepresentable = append(unrepresentable, item.dependency)
+		case osvSkipUnsupportedIdentity:
+			unsupportedIdentities = append(unsupportedIdentities, item.dependency)
 		}
 	}
 
 	reportUnsupportedOSVDependencies(w, unsupported)
-	reportUnrepresentableOSVDependencies(w, unrepresentable)
+	reportUnsupportedOSVIdentities(w, unsupportedIdentities)
 }
 
 func reportUnsupportedOSVDependencies(w io.Writer, skipped []database.Dependency) {
@@ -193,7 +207,7 @@ func reportUnsupportedOSVDependencies(w io.Writer, skipped []database.Dependency
 	)
 }
 
-func reportUnrepresentableOSVDependencies(w io.Writer, skipped []database.Dependency) {
+func reportUnsupportedOSVIdentities(w io.Writer, skipped []database.Dependency) {
 	if len(skipped) == 0 {
 		return
 	}
@@ -214,17 +228,14 @@ func reportUnrepresentableOSVDependencies(w io.Writer, skipped []database.Depend
 	sort.Strings(values)
 
 	dependencyLabel := "dependency with a package identity"
-	purlLabel := "a PURL"
 	if len(skipped) != 1 {
 		dependencyLabel = "dependencies with package identities"
-		purlLabel = "PURLs"
 	}
 	_, _ = fmt.Fprintf(
 		w,
-		"Skipping %d %s that cannot be represented as %s: %s.\n",
+		"Skipping %d %s that cannot be queried in OSV: %s.\n",
 		len(skipped),
 		dependencyLabel,
-		purlLabel,
 		strings.Join(values, ", "),
 	)
 }
@@ -469,6 +480,7 @@ func syncVulnerabilitiesForDeps(db *database.DB, source vulns.Source, lockfileDe
 
 	totalToFetch := len(uniqueVulnIDs)
 	var fetchCount int
+	var fetchErr error
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, vulnsSemaphoreSize)
 
@@ -483,6 +495,14 @@ func syncVulnerabilitiesForDeps(db *database.DB, source vulns.Source, lockfileDe
 			mu.Lock()
 			defer mu.Unlock()
 			fetchCount++
+			if fetchErr == nil {
+				switch {
+				case err != nil:
+					fetchErr = fmt.Errorf("fetching vulnerability %s: %w", id, err)
+				case fullVuln == nil:
+					fetchErr = fmt.Errorf("vulnerability %s not found", id)
+				}
+			}
 			if err == nil && fullVuln != nil {
 				fetchedVulns[id] = fullVuln
 			}
@@ -496,6 +516,9 @@ func syncVulnerabilitiesForDeps(db *database.DB, source vulns.Source, lockfileDe
 
 	if isTTY && !quiet && totalToFetch > 0 {
 		_, _ = fmt.Fprintf(w, "\r\033[K")
+	}
+	if fetchErr != nil {
+		return fetchErr
 	}
 
 	// Clear existing vulns and store results
@@ -639,7 +662,11 @@ Results are grouped by severity.
 By default, syncs vulnerability data from OSV before scanning. The sync uses a
 24-hour cache so repeated scans won't re-fetch everything.
 Use --live to query OSV directly for each dependency version.
-Use --no-sync to skip the sync and use only previously cached data.`,
+Use --no-sync to skip the sync and use only previously cached data.
+Use --lockfile to scan a local lockfile directly, without git history or the
+index. It always queries OSV live.
+Use --fail-on to exit with status 1 for findings at or above a severity threshold.
+The report is written before exiting; --severity only filters the report.`,
 		RunE: runVulnsScan,
 	}
 
@@ -647,13 +674,24 @@ Use --no-sync to skip the sync and use only previously cached data.`,
 	scanCmd.Flags().StringP("branch", "b", "", "Branch to query (default: current branch)")
 	scanCmd.Flags().StringP("ecosystem", "e", "", "Filter by ecosystem")
 	scanCmd.Flags().StringP("severity", "s", "", "Minimum severity to report: critical, high, medium, low")
+	scanCmd.Flags().String("fail-on", "", "Fail for findings at or above: critical, high, medium, low")
 	scanCmd.Flags().StringP("format", "f", "text", "Output format: text, json, sarif")
 	scanCmd.Flags().Bool("live", false, "Query OSV directly instead of using cached data")
 	scanCmd.Flags().Bool("no-sync", false, "Skip auto-sync and use only cached vulnerability data")
+	addLockfileFlag(scanCmd)
 	parent.AddCommand(scanCmd)
 }
 
 func runVulnsScan(cmd *cobra.Command, args []string) error {
+	defer CleanupOutput()
+	failOn, _ := cmd.Flags().GetString("fail-on")
+	failOn = strings.ToLower(failOn)
+	if cmd.Flags().Changed("fail-on") {
+		level, ok := severityOrder[failOn]
+		if !ok || level == severityOrder["unknown"] {
+			return fmt.Errorf("invalid --fail-on %q: expected critical, high, medium, or low", failOn)
+		}
+	}
 	commit, _ := cmd.Flags().GetString("commit")
 	branchName, _ := cmd.Flags().GetString("branch")
 	ecosystem, _ := cmd.Flags().GetString("ecosystem")
@@ -665,17 +703,12 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 	live, _ := cmd.Flags().GetBool("live")
 	noSync, _ := cmd.Flags().GetBool("no-sync")
 
-	repo, err := git.OpenRepository(".")
-	if err != nil {
-		return fmt.Errorf("not in a git repository: %w", err)
-	}
-
-	deps, db, err := getDependenciesWithDB(repo, commit, branchName)
+	deps, db, err := loadDependencies(cmd, commit, branchName)
 	if db != nil {
 		defer func() { _ = db.Close() }()
 	}
 	if err != nil {
-		return fmt.Errorf("loading dependencies: %w", err)
+		return err
 	}
 
 	// Filter by ecosystem
@@ -690,8 +723,8 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 	}
 
 	if len(lockfileDeps) == 0 {
-		if format == formatJSON {
-			return outputVulnsJSON(cmd, nil)
+		if format != formatText {
+			return outputVulnsScan(cmd, nil, format)
 		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No lockfile dependencies found to scan.")
 		return nil
@@ -700,7 +733,7 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 	// Auto-sync before cached scan (skip for --live and --no-sync)
 	if !live && !noSync && db != nil {
 		source := osv.New(osv.WithUserAgent(userAgent))
-		if err := syncVulnerabilitiesForDeps(db, source, lockfileDeps, false, false, cmd.OutOrStdout()); err != nil {
+		if err := syncVulnerabilitiesForDeps(db, source, lockfileDeps, false, false, cmd.ErrOrStderr()); err != nil {
 			return fmt.Errorf("syncing vulnerabilities: %w", err)
 		}
 	}
@@ -717,18 +750,23 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 	if live || db == nil {
 		// Live query mode - use OSV API directly
 		var skipped []skippedOSVDependency
-		vulnResults, skipped, err = scanLive(lockfileDeps, minSeverity)
+		vulnResults, skipped, err = scanLive(lockfileDeps, allSeverities)
 		if err != nil {
 			return err
 		}
 		reportSkippedOSVDependencies(cmd.ErrOrStderr(), skipped)
 	} else {
 		// Cached mode - use stored vulnerability data
-		vulnResults, err = scanCached(db, lockfileDeps, minSeverity)
+		vulnResults, err = scanCached(db, lockfileDeps, allSeverities, newRangeWarner(cmd.ErrOrStderr()))
 		if err != nil {
 			return err
 		}
 	}
+
+	policyErr := vulnerabilityPolicyError(vulnResults, failOn)
+	vulnResults = slices.DeleteFunc(vulnResults, func(result VulnResult) bool {
+		return severityOrder[result.Severity] > minSeverity
+	})
 
 	// Sort by severity, then package name
 	sort.Slice(vulnResults, func(i, j int) bool {
@@ -738,23 +776,38 @@ func runVulnsScan(cmd *cobra.Command, args []string) error {
 		return vulnResults[i].Package < vulnResults[j].Package
 	})
 
-	if len(vulnResults) == 0 {
-		if format == formatJSON {
-			return outputVulnsJSON(cmd, vulnResults)
-		}
-		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No vulnerabilities found.")
-		return nil
+	if err := outputVulnsScan(cmd, vulnResults, format); err != nil {
+		return err
 	}
+	return policyErr
+}
 
+func outputVulnsScan(cmd *cobra.Command, results []VulnResult, format string) error {
 	switch format {
 	case formatJSON:
-		return outputVulnsJSON(cmd, vulnResults)
+		return outputVulnsJSON(cmd, results)
 	case "sarif":
-		return outputVulnsSARIF(cmd, vulnResults)
+		return outputVulnsSARIF(cmd, results)
 	default:
-		outputVulnsText(cmd, vulnResults)
+		if len(results) == 0 {
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), "No vulnerabilities found.")
+			return err
+		}
+		outputVulnsText(cmd, results)
 		return nil
 	}
+}
+
+func vulnerabilityPolicyError(results []VulnResult, failOn string) error {
+	if failOn == "" {
+		return nil
+	}
+	for _, result := range results {
+		if level, ok := severityOrder[result.Severity]; ok && level <= severityOrder[failOn] {
+			return fmt.Errorf("%w: findings at or above %s severity", ErrVulnerabilityPolicy, failOn)
+		}
+	}
+	return nil
 }
 
 func scanLive(deps []database.Dependency, minSeverity int) ([]VulnResult, []skippedOSVDependency, error) {
@@ -777,10 +830,21 @@ func scanLiveWithSource(source vulns.Source, deps []database.Dependency, minSeve
 	}
 
 	var vulnResults []VulnResult
-
+	fetched := make(map[string]*vulns.Vulnerability)
 	for i, batchVulns := range results {
 		dep := queries[i].dependency
-		for _, v := range batchVulns {
+		for _, summary := range batchVulns {
+			v := fetched[summary.ID]
+			if v == nil {
+				v, err = source.Get(ctx, summary.ID)
+				if err != nil {
+					return nil, skipped, fmt.Errorf("fetching vulnerability %s: %w", summary.ID, err)
+				}
+				if v == nil {
+					return nil, skipped, fmt.Errorf("vulnerability %s not found", summary.ID)
+				}
+				fetched[summary.ID] = v
+			}
 			sev := v.SeverityLevel()
 			if severityOrder[sev] > minSeverity {
 				continue
@@ -809,7 +873,30 @@ func scanLiveWithSource(source vulns.Source, deps []database.Dependency, minSeve
 	return vulnResults, skipped, nil
 }
 
-func scanCached(db *database.DB, deps []database.Dependency, minSeverity int) ([]VulnResult, error) {
+// rangeWarner reports stored affected ranges that fail to parse, once per
+// advisory and package. A nil *rangeWarner reports nothing.
+type rangeWarner struct {
+	w    io.Writer
+	seen map[string]bool
+}
+
+func newRangeWarner(w io.Writer) *rangeWarner {
+	return &rangeWarner{w: w, seen: make(map[string]bool)}
+}
+
+func (rw *rangeWarner) warn(vulnID, pkg string, err error) {
+	if rw == nil {
+		return
+	}
+	key := vulnID + "\x00" + pkg
+	if rw.seen[key] {
+		return
+	}
+	rw.seen[key] = true
+	_, _ = fmt.Fprintf(rw.w, "Warning: could not parse affected versions of %s for %s (%v); reporting it for every version.\n", vulnID, pkg, err)
+}
+
+func scanCached(db *database.DB, deps []database.Dependency, minSeverity int, rw *rangeWarner) ([]VulnResult, error) {
 
 	var vulnResults []VulnResult
 
@@ -850,10 +937,14 @@ func scanCached(db *database.DB, deps []database.Dependency, minSeverity int) ([
 				}
 			}
 
-			// Parse the affected version range for matching
+			// Without a usable range every version is reported as affected.
 			var affectedRange *vers.Range
 			if vp != nil && vp.AffectedVersions != "" {
-				affectedRange, _ = vers.Parse(vp.AffectedVersions)
+				affectedRange, err = vers.Parse(vp.AffectedVersions)
+				if err != nil {
+					affectedRange = nil
+					rw.warn(v.ID, key.ecosystem+"/"+key.name, err)
+				}
 			}
 
 			// Check each dep version against the affected range
@@ -1232,7 +1323,8 @@ func addVulnsDiffCmd(parent *cobra.Command) {
 		Use:   "diff [from] [to]",
 		Short: "Compare vulnerabilities between commits",
 		Long: `Show vulnerabilities that were added or fixed between two commits.
-Defaults to comparing HEAD~1 with HEAD.`,
+With no refs, compares the selected branch's latest indexed commit with its first parent.
+With one ref, compares that ref with HEAD. With two refs, compares them directly.`,
 		RunE: runVulnsDiff,
 	}
 
@@ -1282,13 +1374,34 @@ func runVulnsDiff(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Get vulnerabilities at both refs
-	fromVulns, err := getVulnsAtRef(repo, db, branch.ID, fromRef, ecosystem, ecosystemFilter)
+	rw := newRangeWarner(cmd.ErrOrStderr())
+	var fromVulns, toVulns []VulnResult
+	if len(args) == 0 {
+		toRef = branch.LastAnalyzedSHA
+		if toRef == "" {
+			return fmt.Errorf("branch %q has no indexed tip", branch.Name)
+		}
+		// Use the Git first parent, not the previous indexed position (which may be a merged commit).
+		fromRef, err = resolveVulnsRef(repo, toRef+"~1")
+		if err != nil {
+			return fmt.Errorf("getting parent of indexed tip for branch %q: %w", branch.Name, err)
+		}
+		if _, err := db.GetCommitPosition(fromRef, branch.ID); err != nil {
+			return fmt.Errorf("getting indexed parent for branch %q: %w", branch.Name, err)
+		}
+		fromVulns, err = getVulnsAtCommit(db, branch.ID, fromRef, ecosystem, ecosystemFilter, rw)
+	} else {
+		fromVulns, err = getVulnsAtRef(repo, db, branch.ID, fromRef, ecosystem, ecosystemFilter, rw)
+	}
 	if err != nil {
 		return fmt.Errorf("getting vulns at %s: %w", fromRef, err)
 	}
 
-	toVulns, err := getVulnsAtRef(repo, db, branch.ID, toRef, ecosystem, ecosystemFilter)
+	if len(args) == 0 {
+		toVulns, err = getVulnsAtCommit(db, branch.ID, toRef, ecosystem, ecosystemFilter, rw)
+	} else {
+		toVulns, err = getVulnsAtRef(repo, db, branch.ID, toRef, ecosystem, ecosystemFilter, rw)
+	}
 	if err != nil {
 		return fmt.Errorf("getting vulns at %s: %w", toRef, err)
 	}
@@ -1367,13 +1480,14 @@ func getVulnsAtRef(
 	branchID int64,
 	ref, ecosystem string,
 	filter config.EcosystemFilter,
+	rw *rangeWarner,
 ) ([]VulnResult, error) {
 	sha, err := resolveVulnsRef(repo, ref)
 	if err != nil {
 		return nil, err
 	}
 
-	return getVulnsAtCommit(db, branchID, sha, ecosystem, filter)
+	return getVulnsAtCommit(db, branchID, sha, ecosystem, filter, rw)
 }
 
 func resolveVulnsRef(repo *git.Repository, ref string) (string, error) {
@@ -1390,6 +1504,7 @@ func getVulnsAtCommit(
 	branchID int64,
 	sha, ecosystem string,
 	filter config.EcosystemFilter,
+	rw *rangeWarner,
 ) ([]VulnResult, error) {
 	deps, err := db.GetDependenciesAtRef(sha, branchID)
 	if err != nil {
@@ -1411,12 +1526,12 @@ func getVulnsAtCommit(
 	}
 
 	// Use cached vulnerability data from the database
-	return scanCached(db, lockfileDeps, allSeverities)
+	return scanCached(db, lockfileDeps, allSeverities, rw)
 }
 
 // getAllTimeVulns gets all vulnerabilities that have ever affected the codebase
 // by scanning commit history and collecting any vulnerability that was present.
-func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter config.EcosystemFilter) ([]VulnResult, error) {
+func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter config.EcosystemFilter, rw *rangeWarner) ([]VulnResult, error) {
 	// Get recent commits with changes
 	const allTimeVulnsLimit = 100
 	commits, err := db.GetCommitsWithChanges(database.LogOptions{
@@ -1432,7 +1547,7 @@ func getAllTimeVulns(db *database.DB, branchID int64, ecosystem string, filter c
 	seen := make(map[string]VulnResult) // key: vulnID:package:version
 
 	for _, c := range commits {
-		vulns, err := getVulnsAtCommit(db, branchID, c.SHA, ecosystem, filter)
+		vulns, err := getVulnsAtCommit(db, branchID, c.SHA, ecosystem, filter, rw)
 		if err != nil {
 			continue
 		}
@@ -1510,11 +1625,12 @@ func runVulnsBlame(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get vulnerabilities
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	var vulns []VulnResult
 	if allTime {
-		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter)
+		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter, rw)
 	} else {
-		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter)
+		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulnerabilities: %w", err)
@@ -1720,9 +1836,10 @@ func runVulnsLog(cmd *cobra.Command, args []string) error {
 	var entries []VulnLogEntry
 	var prevVulns []VulnResult
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	for i, c := range commits {
 		// Get vulns at this commit
-		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter)
+		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter, rw)
 		if err != nil {
 			continue
 		}
@@ -1907,9 +2024,9 @@ func runVulnsHistory(cmd *cobra.Command, args []string) error {
 		}
 
 		p := purl.MakePURL(pkgDep.Ecosystem, pkgDep.Name, pkgDep.Requirement)
-		if p == nil {
+		if !hasOSVPackageIdentity(p) {
 			return fmt.Errorf(
-				"querying OSV for %s package %q: package identity cannot be represented as a PURL",
+				"querying OSV for %s package %q: package identity cannot be queried in OSV",
 				pkgDep.Ecosystem,
 				pkgDep.Name,
 			)
@@ -1985,7 +2102,7 @@ Shows the exposure time from when the vulnerable package was first added.`,
 	}
 
 	exposureCmd.Flags().StringP("branch", "b", "", "Branch to query (default: first tracked branch)")
-	exposureCmd.Flags().StringP("ref", "r", "", "Check exposure at specific commit (default: HEAD)")
+	exposureCmd.Flags().StringP("ref", "r", "", "Check exposure at specific commit (default: selected branch's latest indexed commit)")
 	exposureCmd.Flags().StringP("ecosystem", "e", "", "Filter by ecosystem")
 	exposureCmd.Flags().StringP("severity", "s", "", "Minimum severity: critical, high, medium, low")
 	exposureCmd.Flags().StringP("format", "f", "text", "Output format: text, json")
@@ -2032,18 +2149,15 @@ func runVulnsExposure(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Get vulnerabilities at the specified ref
-	targetRef := ref
-	if targetRef == "" {
-		targetRef = refHEAD
-	}
-
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	var vulns []VulnResult
 	if allTime {
 		// Get all historical vulnerabilities by scanning commit history
-		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter)
+		vulns, err = getAllTimeVulns(db, branch.ID, ecosystem, ecosystemFilter, rw)
+	} else if ref == "" {
+		vulns, err = getVulnsAtCommit(db, branch.ID, branch.LastAnalyzedSHA, ecosystem, ecosystemFilter, rw)
 	} else {
-		vulns, err = getVulnsAtRef(repo, db, branch.ID, targetRef, ecosystem, ecosystemFilter)
+		vulns, err = getVulnsAtRef(repo, db, branch.ID, ref, ecosystem, ecosystemFilter, rw)
 	}
 	if err != nil {
 		return fmt.Errorf("getting vulnerabilities: %w", err)
@@ -2296,8 +2410,9 @@ func runVulnsPraise(cmd *cobra.Command, args []string) error {
 	var entries []VulnPraiseEntry
 	var prevVulns []VulnResult
 
+	rw := newRangeWarner(cmd.ErrOrStderr())
 	for i, c := range commits {
-		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter)
+		currentVulns, err := getVulnsAtCommit(db, branch.ID, c.SHA, ecosystem, ecosystemFilter, rw)
 		if err != nil {
 			continue
 		}

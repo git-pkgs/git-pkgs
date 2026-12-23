@@ -2,13 +2,17 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
+	"github.com/git-pkgs/git-pkgs/internal/depsource"
 )
 
 func TestDiff_ManifestDeleted(t *testing.T) {
@@ -525,6 +529,80 @@ func TestComputeDiff_DuplicatePackageVersionsInLockfile(t *testing.T) {
 	}
 	if len(result.Removed) != 0 {
 		t.Errorf("expected 0 removed, got %d: %+v", len(result.Removed), result.Removed)
+	}
+}
+
+func TestComputeDiffDuplicateSources(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+
+	dependency := func(name, requirement, target string) database.Dependency {
+		d := database.Dependency{Name: name, Requirement: requirement, ManifestPath: "manifest.json"}
+		if target != "" {
+			d.Source = depsource.Source{Kind: "path", Target: target}
+		}
+		return d
+	}
+	from := []database.Dependency{
+		dependency("shared", "1.0", "../z-old"),
+		dependency("shared", "1.0", "../same"),
+		dependency("ordinary", "1.0", ""),
+		dependency("shared", "1.0", "../a-old"),
+		dependency("shared", "1.0", "../same"),
+		dependency("removed", "", "../removed"),
+	}
+	to := []database.Dependency{
+		dependency("shared", "1.1", "../z-new"),
+		dependency("shared", "1.0", "../same"),
+		dependency("shared", "1.0", "../a-new"),
+		dependency("ordinary", "2.0", ""),
+		dependency("shared", "1.2", "../zz-extra"),
+		dependency("shared", "1.0", "../same"),
+	}
+
+	result := computeDiff(from, to)
+	slices.Reverse(from)
+	slices.Reverse(to)
+	if reordered := computeDiff(from, to); !reflect.DeepEqual(result, reordered) {
+		t.Fatalf("diff changed after reordering input: %+v vs %+v", result, reordered)
+	}
+	if len(result.Added) != 1 || result.Added[0].ToSource.Target != "../zz-extra" ||
+		len(result.Removed) != 1 || result.Removed[0].FromSource.Target != "../removed" {
+		t.Fatalf("unexpected added/removed entries: %+v", result)
+	}
+	if len(result.Modified) != 3 || result.Modified[0].Name != "ordinary" {
+		t.Fatalf("unexpected modified entries: %+v", result.Modified)
+	}
+	for i, oldPath := range []string{"../a-old", "../z-old"} {
+		entry := result.Modified[i+1]
+		if entry.FromSource.Target != oldPath || entry.ToSource.Target != strings.Replace(oldPath, "-old", "-new", 1) {
+			t.Errorf("unexpected source pairing: %+v", entry)
+		}
+	}
+
+	encoded, err := json.Marshal(result.Modified[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expectedJSON = `{"name":"ordinary","manifest_path":"manifest.json","from_requirement":"1.0","to_requirement":"2.0"}`
+	if string(encoded) != expectedJSON {
+		t.Errorf("ordinary diff JSON = %s, want %s", encoded, expectedJSON)
+	}
+
+	cmd := NewRootCmd()
+	var text bytes.Buffer
+	cmd.SetOut(&text)
+	if err := outputDiffText(cmd, result); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"~ ordinary 1.0 -> 2.0 (manifest.json)",
+		"~ shared 1.0 [path ../a-old -> path ../a-new] (manifest.json)",
+		"~ shared 1.0 -> 1.1 [path ../z-old -> path ../z-new] (manifest.json)",
+		"- removed path ../removed (manifest.json)",
+	} {
+		if !strings.Contains(text.String(), line) {
+			t.Errorf("expected %q in diff:\n%s", line, text.String())
+		}
 	}
 }
 

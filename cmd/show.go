@@ -84,7 +84,7 @@ func filterChangesByEcosystemConfig(changes []database.Change, allows func(strin
 	}
 	filtered := make([]database.Change, 0, len(changes))
 	for _, c := range changes {
-		if allows(c.Ecosystem) {
+		if allows(c.ManifestEcosystem) {
 			filtered = append(filtered, c)
 		}
 	}
@@ -135,12 +135,15 @@ func getChangesForCommit(repo *git.Repository, commitRef string) ([]database.Cha
 			Name:                   c.Name,
 			Ecosystem:              c.Ecosystem,
 			PURL:                   c.PURL,
+			Source:                 c.Source,
 			ChangeType:             c.ChangeType,
 			Requirement:            c.Requirement,
 			PreviousRequirement:    c.PreviousRequirement,
+			PreviousSource:         c.PreviousSource,
 			DependencyType:         c.DependencyType,
 			PreviousDependencyType: c.PreviousDependencyType,
 			ManifestPath:           c.ManifestPath,
+			ManifestEcosystem:      c.ManifestEcosystem,
 		})
 	}
 
@@ -194,6 +197,9 @@ func outputShowText(cmd *cobra.Command, changes []database.Change) error {
 				line += fmt.Sprintf(" %s", c.Requirement)
 			}
 
+			if c.ChangeType == changeTypeModified && c.PreviousRequirement == "" && c.Source != c.PreviousSource {
+				line += Sanitize(fmt.Sprintf(" [%s -> %s]", c.PreviousSource, c.Source))
+			}
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), line)
 		}
 		_, _ = fmt.Fprintln(cmd.OutOrStdout())

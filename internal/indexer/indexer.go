@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/analyzer"
@@ -142,6 +143,10 @@ func (idx *Indexer) Run() (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
+	shallow, err := idx.repo.ShallowCommits()
+	if err != nil {
+		return nil, fmt.Errorf("reading shallow commits: %w", err)
+	}
 
 	if !idx.opts.Quiet {
 		idx.progress = progress.New(idx.opts.Output)
@@ -188,6 +193,10 @@ func (idx *Indexer) Run() (*Result, error) {
 				continue
 			}
 
+			// Git treats shallow boundaries as roots even though the object lists parents.
+			if slices.Contains(shallow, hash) {
+				commit.ParentHashes = nil
+			}
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
 			if err != nil {
 				if idx.opts.FailOnCommitError {
@@ -239,7 +248,7 @@ func (idx *Indexer) Run() (*Result, error) {
 				for _, change := range analysisResult.Changes {
 					manifest := database.ManifestInfo{
 						Path:      change.ManifestPath,
-						Ecosystem: change.Ecosystem,
+						Ecosystem: change.ManifestEcosystem,
 						Kind:      change.Kind,
 					}
 					changeInfo := database.ChangeInfo{
@@ -247,9 +256,11 @@ func (idx *Indexer) Run() (*Result, error) {
 						Name:                   change.Name,
 						Ecosystem:              change.Ecosystem,
 						PURL:                   change.PURL,
+						Source:                 change.Source,
 						ChangeType:             change.ChangeType,
 						Requirement:            change.Requirement,
 						PreviousRequirement:    change.PreviousRequirement,
+						PreviousSource:         change.PreviousSource,
 						DependencyType:         change.DependencyType,
 						PreviousDependencyType: change.PreviousDependencyType,
 					}
@@ -267,7 +278,7 @@ func (idx *Indexer) Run() (*Result, error) {
 						for key, entry := range analysisResult.Snapshot {
 							manifest := database.ManifestInfo{
 								Path:      key.ManifestPath,
-								Ecosystem: entry.Ecosystem,
+								Ecosystem: entry.ManifestEcosystem,
 								Kind:      entry.Kind,
 							}
 							snapshotInfo := database.SnapshotInfo{
@@ -275,6 +286,7 @@ func (idx *Indexer) Run() (*Result, error) {
 								Name:           key.Name,
 								Ecosystem:      entry.Ecosystem,
 								PURL:           entry.PURL,
+								Source:         entry.Source,
 								Requirement:    entry.Requirement,
 								DependencyType: entry.DependencyType,
 								Integrity:      entry.Integrity,
@@ -294,7 +306,7 @@ func (idx *Indexer) Run() (*Result, error) {
 				for key, entry := range snapshot {
 					manifest := database.ManifestInfo{
 						Path:      key.ManifestPath,
-						Ecosystem: entry.Ecosystem,
+						Ecosystem: entry.ManifestEcosystem,
 						Kind:      entry.Kind,
 					}
 					snapshotInfo := database.SnapshotInfo{
@@ -302,6 +314,7 @@ func (idx *Indexer) Run() (*Result, error) {
 						Name:           key.Name,
 						Ecosystem:      entry.Ecosystem,
 						PURL:           entry.PURL,
+						Source:         entry.Source,
 						Requirement:    entry.Requirement,
 						DependencyType: entry.DependencyType,
 						Integrity:      entry.Integrity,
@@ -337,7 +350,7 @@ func (idx *Indexer) Run() (*Result, error) {
 			for key, entry := range snapshot {
 				manifest := database.ManifestInfo{
 					Path:      key.ManifestPath,
-					Ecosystem: entry.Ecosystem,
+					Ecosystem: entry.ManifestEcosystem,
 					Kind:      entry.Kind,
 				}
 				snapshotInfo := database.SnapshotInfo{
@@ -345,6 +358,7 @@ func (idx *Indexer) Run() (*Result, error) {
 					Name:           key.Name,
 					Ecosystem:      entry.Ecosystem,
 					PURL:           entry.PURL,
+					Source:         entry.Source,
 					Requirement:    entry.Requirement,
 					DependencyType: entry.DependencyType,
 					Integrity:      entry.Integrity,
@@ -380,7 +394,7 @@ func filterSnapshot(snapshot analyzer.Snapshot, filter config.EcosystemFilter) a
 	}
 	filtered := make(analyzer.Snapshot, len(snapshot))
 	for key, entry := range snapshot {
-		if filter.Allows(entry.Ecosystem) {
+		if filter.Allows(entry.ManifestEcosystem) {
 			filtered[key] = entry
 		}
 	}
@@ -396,12 +410,14 @@ func convertDBSnapshot(dbSnapshot map[string]database.SnapshotInfo) analyzer.Sna
 			Requirement:  info.Requirement,
 		}
 		result[key] = analyzer.SnapshotEntry{
-			Ecosystem:      info.Ecosystem,
-			PURL:           info.PURL,
-			Requirement:    info.Requirement,
-			DependencyType: info.DependencyType,
-			Integrity:      info.Integrity,
-			Direct:         info.Direct,
+			Ecosystem:         info.Ecosystem,
+			ManifestEcosystem: info.ManifestEcosystem,
+			PURL:              info.PURL,
+			Source:            info.Source,
+			Requirement:       info.Requirement,
+			DependencyType:    info.DependencyType,
+			Integrity:         info.Integrity,
+			Direct:            info.Direct,
 		}
 	}
 	return result

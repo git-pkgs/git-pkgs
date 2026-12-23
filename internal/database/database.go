@@ -11,7 +11,7 @@ import (
 
 const (
 	// SchemaVersion changes when the SQLite schema changes.
-	SchemaVersion = 16
+	SchemaVersion = 19
 	// IndexVersion changes when existing Git history must be processed again,
 	// including parser changes and new derived data.
 	IndexVersion = 1

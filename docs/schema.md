@@ -107,6 +107,8 @@ Records each dependency addition, modification, or removal.
 | change_type | text | "added", "modified", or "removed" |
 | requirement | text | Version constraint after change |
 | previous_requirement | text | Version constraint before change (for modifications) |
+| source | text | JSON declaration of the dependency source, or NULL when unspecified |
+| previous_source | text | Previous source declaration for modifications, or NULL |
 | dependency_type | text | "runtime", "development", etc. |
 | created_at | datetime | |
 | updated_at | datetime | |
@@ -126,6 +128,7 @@ Stores the complete dependency state at intervals. Enables fast queries for "wha
 | ecosystem | text | Package ecosystem |
 | purl | text | Package URL |
 | requirement | text | Version constraint |
+| source | text | JSON source declaration (kind, value, and any branch, tag, ref, or relative path), or NULL |
 | dependency_type | text | "runtime", "development", etc. |
 | integrity | text | SHA256/SHA512 hash from lockfile |
 | created_at | datetime | |
@@ -153,6 +156,8 @@ Caches package metadata from registries and vulnerability sync status.
 | funding_synced_at | datetime | When funding metadata was last fetched |
 | maintainers | text | JSON-encoded package maintainer data |
 | maintainers_synced_at | datetime | When maintainer data was last fetched |
+| repository_parent | text | JSON-encoded declared parent of the package's source repository, or NULL when none |
+| repository_parent_synced_at | datetime | When the repository parent was last fetched |
 | downloads | integer | Package download count from metadata source |
 | downloads_period | text | Period the download count covers |
 | dependent_packages_count | integer | Number of packages depending on this package |

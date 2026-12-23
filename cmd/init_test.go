@@ -110,6 +110,29 @@ func runCmd(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	return stdoutBuf.String(), stderrBuf.String(), err
 }
 
+func TestInitReportsUnsupportedExtensionFromLinkedWorktree(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "README.md", "# Test", "Initial commit")
+
+	worktreeDir := filepath.Join(t.TempDir(), "wt")
+	gitCmd := exec.Command("git", "worktree", "add", "--relative-paths", worktreeDir, "-b", "wt-branch")
+	gitCmd.Dir = repoDir
+	if out, err := gitCmd.CombinedOutput(); err != nil {
+		t.Skipf("git worktree add --relative-paths not supported: %v\n%s", err, out)
+	}
+
+	cleanup := chdir(t, worktreeDir)
+	defer cleanup()
+
+	_, _, err := runCmd(t, "init")
+	if err == nil {
+		t.Fatal("expected init to fail on the relativeworktrees extension")
+	}
+	if !strings.Contains(err.Error(), "unknown extension: relativeworktrees") {
+		t.Errorf("expected unknown extension error, got: %v", err)
+	}
+}
+
 func TestInitCommand(t *testing.T) {
 	t.Run("creates database in .git directory", func(t *testing.T) {
 		repoDir := createTestRepo(t)

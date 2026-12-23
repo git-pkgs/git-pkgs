@@ -33,6 +33,24 @@ $ git pkgs vulns main
 
 ## Examples
 
+Fail CI for high or critical vulnerabilities:
+
+```sh
+git pkgs vulns scan --fail-on high
+```
+
+`--fail-on` accepts `critical`, `high`, `medium`, or `low`. The scan writes its report, then exits 1 if a finding meets or exceeds the threshold. Without this flag, findings do not change the exit status. Unknown severities do not meet a named threshold.
+
+Scan a lockfile that is not tracked in git, such as a library's local `poetry.lock`:
+
+```sh
+git pkgs vulns scan --lockfile poetry.lock
+```
+
+`--lockfile` parses the file directly and queries OSV live, without opening the repository or index, so it also works outside a git repository. It cannot be combined with `--commit` or `--branch`, and it rejects manifests such as `package.json` that do not list resolved versions. In `pom.xml` and Gradle build files, dependencies without a single resolved version (no version, a range, a dynamic version or an unresolved `${...}` property) are skipped and listed on stderr; if none remain, the command fails and suggests `maven-resolved-dependencies.txt` or `gradle.lockfile`.
+
+`--severity` controls only the displayed findings. For example, `git pkgs vulns scan --severity critical --fail-on high` still fails for a high-severity finding even though it is hidden from the report. Cached and `--live` scans use the same thresholds.
+
 Show only critical and high severity:
 
 ```
@@ -115,6 +133,11 @@ Options: `-e`, `-s`, `-b`, `-f`, `--summary`
 
 ### exposure
 
+By default, queries the selected branch's latest indexed commit, even when another
+branch is checked out. Select a branch with `--branch` (defaults to the first
+tracked branch), or use `--ref` to query a specific commit or Git ref within that
+branch's indexed history.
+
 Calculate exposure windows and remediation metrics:
 
 ```
@@ -146,11 +169,18 @@ Show all-time stats for all historical vulnerabilities:
 $ git pkgs vulns exposure --all-time --summary
 ```
 
-Options: `-e`, `-s`, `-b`, `-f`, `--summary`, `--all-time`
+Options: `-e`, `-s`, `-b`, `-r`/`--ref`, `-f`, `--summary`, `--all-time`
 
 ### diff
 
 Compare vulnerability state between two commits:
+
+With no positional refs, compares the selected branch's latest indexed commit
+with its first parent, regardless of which branch is checked out. Use `--branch`
+to select a tracked branch; otherwise the first tracked branch is used. With one
+positional ref, compares that ref with the working tree's `HEAD`. Two positional
+refs select both endpoints explicitly. The default comparison requires an
+indexed parent commit.
 
 ```
 $ git pkgs vulns diff main feature-branch
