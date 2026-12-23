@@ -2,11 +2,14 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -111,10 +114,30 @@ func open(path string) (*DB, error) {
 	db := &DB{DB: sqlDB, path: path}
 	if err := db.OptimizeForReads(); err != nil {
 		_ = sqlDB.Close()
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_READONLY_DIRECTORY && standaloneDatabase(path) {
+			// A standalone WAL database needs immutable mode when SQLite cannot create sidecars.
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=ro&immutable=1"}
+			db.DB, err = sql.Open("sqlite", u.String())
+			return db, err
+		}
 		return nil, fmt.Errorf("optimizing database: %w", err)
 	}
 
 	return db, nil
+}
+
+func standaloneDatabase(path string) bool {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(path + suffix); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
 }
 
 func (db *DB) OptimizeForBulkWrites() error {

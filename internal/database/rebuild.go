@@ -6,20 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-
-	"github.com/gofrs/flock"
 )
-
-// Add new user-owned or cache tables here. Git-derived tables are rebuilt.
-var preservedTables = []string{
-	"packages",
-	"versions",
-	"version_lists",
-	"vulnerabilities",
-	"vulnerability_packages",
-	"notes",
-}
 
 // RebuildFunc populates Git-derived tables in a fresh replacement database.
 type RebuildFunc func(previous, replacement *DB) error
@@ -39,230 +26,103 @@ func (e *RebuildRequiredError) Error() string {
 	)
 }
 
-// OpenWithRebuild upgrades a database and uses rebuild when its derived data is
-// out of date. The existing file is replaced only after rebuild succeeds.
+// OpenWithRebuild updates derived history in one transaction after schema migration.
 func OpenWithRebuild(path string, rebuild RebuildFunc) (*DB, UpgradeResult, error) {
-	return openWithDatabaseLock(path, func() (*DB, UpgradeResult, error) {
-		previous, result, err := openAndUpgrade(path)
-		if err != nil {
-			return nil, result, err
-		}
-		if !result.RequiresRebuild() {
-			return previous, result, nil
-		}
-		if rebuild == nil {
-			_ = previous.Close()
-			return nil, result, &RebuildRequiredError{
-				CurrentVersion: result.ToIndexVersion,
-				TargetVersion:  IndexVersion,
-			}
-		}
-
-		replacementPath, err := createReplacementPath(path)
-		if err != nil {
-			_ = previous.Close()
-			return nil, result, err
-		}
-		defer func() { _ = os.Remove(replacementPath) }()
-
-		replacement, err := Create(replacementPath)
-		if err != nil {
-			_ = previous.Close()
-			return nil, result, fmt.Errorf("creating replacement database: %w", err)
-		}
-
-		if err := rebuild(previous, replacement); err != nil {
-			_ = replacement.Close()
-			_ = previous.Close()
-			return nil, result, err
-		}
-		if err := copyPreservedData(previous, replacement); err != nil {
-			_ = replacement.Close()
-			_ = previous.Close()
-			return nil, result, fmt.Errorf("preserving database data: %w", err)
-		}
-		if err := closeForReplacement(previous, replacement); err != nil {
-			return nil, result, err
-		}
-		if err := preserveDatabaseMode(path, replacementPath); err != nil {
-			return nil, result, err
-		}
-		if err := replaceDatabase(path, replacementPath); err != nil {
-			return nil, result, err
-		}
-
-		upgraded, finalResult, err := openAndUpgrade(path)
-		if err != nil {
-			return nil, result, fmt.Errorf("opening rebuilt database: %w", err)
-		}
-		result.ToSchemaVersion = finalResult.ToSchemaVersion
-		result.ToIndexVersion = finalResult.ToIndexVersion
-		result.Rebuilt = true
-		return upgraded, result, nil
-	})
-}
-
-func openWithDatabaseLock(
-	path string,
-	operation func() (*DB, UpgradeResult, error),
-) (db *DB, result UpgradeResult, err error) {
-	upgradeLock := flock.New(path + ".upgrade.lock")
-	if err := upgradeLock.Lock(); err != nil {
-		return nil, result, fmt.Errorf("locking database upgrade: %w", err)
+	db, result, err := openAndUpgrade(path)
+	if err != nil || !result.RequiresRebuild() {
+		return db, result, err
 	}
-	defer func() {
-		if closeErr := upgradeLock.Close(); err == nil && closeErr != nil {
-			if db != nil {
-				_ = db.Close()
-				db = nil
-			}
-			err = fmt.Errorf("unlocking database upgrade: %w", closeErr)
-		}
-	}()
-
-	return operation()
-}
-
-func createReplacementPath(path string) (string, error) {
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".upgrade-*")
+	if rebuild == nil {
+		_ = db.Close()
+		return nil, result, &RebuildRequiredError{CurrentVersion: result.ToIndexVersion, TargetVersion: IndexVersion}
+	}
+	rebuilt, err := db.rebuildIndex(rebuild)
 	if err != nil {
-		return "", fmt.Errorf("creating replacement database path: %w", err)
+		_ = db.Close()
+		return nil, result, err
 	}
-	name := file.Name()
-	if err := file.Close(); err != nil {
-		return "", fmt.Errorf("closing replacement database file: %w", err)
-	}
-	return name, nil
+	result.Rebuilt = rebuilt
+	result.ToIndexVersion = IndexVersion
+	return db, result, nil
 }
 
-func copyPreservedData(previous, replacement *DB) (err error) {
+func (db *DB) rebuildIndex(rebuild RebuildFunc) (bool, error) {
 	ctx := context.Background()
-	conn, err := replacement.Conn(ctx)
+	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = conn.Close() }()
-
-	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS previous", previous.path); err != nil {
-		return err
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", migrationBusyTimeoutMS)); err != nil {
+		return false, err
 	}
-	defer func() { _, _ = conn.ExecContext(ctx, "DETACH DATABASE previous") }()
-
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
+		return false, fmt.Errorf("locking database for rebuild: %w", err)
 	}
+	var dir string
 	defer func() {
-		if err != nil {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		if dir != "" {
+			_ = os.RemoveAll(dir)
 		}
 	}()
+	defer func() {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		_, _ = conn.ExecContext(ctx, "DETACH DATABASE rebuilt")
+	}()
 
-	for _, table := range preservedTables {
-		columns, err := tableColumns(ctx, conn, table)
-		if err != nil {
-			return fmt.Errorf("reading %s columns: %w", table, err)
-		}
-		quotedColumns := make([]string, len(columns))
-		for i, column := range columns {
-			quotedColumns[i] = quoteIdentifier(column)
-		}
-		columnList := strings.Join(quotedColumns, ", ")
-		quotedTable := quoteIdentifier(table)
-		statement := fmt.Sprintf(
-			"INSERT OR REPLACE INTO main.%s (%s) SELECT %s FROM previous.%s",
-			quotedTable,
-			columnList,
-			columnList,
-			quotedTable,
-		)
-		if _, err := conn.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("copying %s: %w", table, err)
-		}
+	// Another process may have finished the rebuild while we waited.
+	version, err := indexVersion(ctx, conn)
+	if err != nil || version == IndexVersion {
+		return false, err
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return err
+	if version > IndexVersion && version != rebuildRequiredIndexVersion {
+		return false, fmt.Errorf("unsupported index version %d", version)
 	}
-	return nil
-}
-
-func tableColumns(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT name FROM pragma_table_info(?) ORDER BY cid", table)
+	dir, err = os.MkdirTemp(filepath.Dir(db.path), ".git-pkgs-rebuild-*")
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var columns []string
-	for rows.Next() {
-		var column string
-		if err := rows.Scan(&column); err != nil {
-			return nil, err
-		}
-		columns = append(columns, column)
+	path := filepath.Join(dir, "index.sqlite3")
+	replacement, err := Create(path)
+	if err != nil {
+		return false, err
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(columns) == 0 {
-		return nil, fmt.Errorf("table has no columns")
-	}
-	return columns, nil
-}
-
-func quoteIdentifier(identifier string) string {
-	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
-}
-
-func closeForReplacement(previous, replacement *DB) error {
-	if _, err := replacement.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		return fmt.Errorf("checkpointing replacement database: %w", err)
+	if err := rebuild(db, replacement); err != nil {
+		_ = replacement.Close()
+		return false, err
 	}
 	if err := replacement.Close(); err != nil {
-		return fmt.Errorf("closing replacement database: %w", err)
+		return false, err
 	}
-	if _, err := previous.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		_ = previous.Close()
-		return fmt.Errorf("checkpointing previous database: %w", err)
+	if err := installIndex(ctx, conn, path); err != nil {
+		return false, fmt.Errorf("installing rebuilt index: %w", err)
 	}
-	if err := previous.Close(); err != nil {
-		return fmt.Errorf("closing previous database: %w", err)
-	}
-	return nil
+	return true, nil
 }
 
-func preserveDatabaseMode(path, replacementPath string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("reading database permissions: %w", err)
-	}
-	if err := os.Chmod(replacementPath, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("preserving database permissions: %w", err)
-	}
-	return nil
-}
-
-func replaceDatabase(path, replacementPath string) error {
-	backupFile, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".backup-*")
-	if err != nil {
-		return fmt.Errorf("creating database backup path: %w", err)
-	}
-	backupPath := backupFile.Name()
-	if err := backupFile.Close(); err != nil {
-		return fmt.Errorf("closing database backup file: %w", err)
-	}
-	if err := os.Remove(backupPath); err != nil {
-		return fmt.Errorf("preparing database backup path: %w", err)
+func installIndex(ctx context.Context, conn *sql.Conn, path string) error {
+	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS rebuilt", path); err != nil {
+		return err
 	}
 
-	if err := os.Rename(path, backupPath); err != nil {
-		return fmt.Errorf("backing up previous database: %w", err)
-	}
-	if err := os.Rename(replacementPath, path); err != nil {
-		if restoreErr := os.Rename(backupPath, path); restoreErr != nil {
-			return fmt.Errorf("installing replacement database: %w; restoring previous database: %v", err, restoreErr)
+	// Recreate the tables so column order matches the fresh index after ALTER TABLE.
+	tables := []string{"branches", "commits", "manifests", "branch_commits", "manifest_licenses", "dependency_changes", "dependency_snapshots"}
+	for i := len(tables) - 1; i >= 0; i-- {
+		if _, err := conn.ExecContext(ctx, "DROP TABLE IF EXISTS main."+tables[i]); err != nil {
+			return err
 		}
-		return fmt.Errorf("installing replacement database: %w", err)
 	}
-	_ = os.Remove(backupPath)
-	return nil
+	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO main."+table+" SELECT * FROM rebuilt."+table); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA main.user_version = %d", IndexVersion)); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, "COMMIT")
+	return err
 }

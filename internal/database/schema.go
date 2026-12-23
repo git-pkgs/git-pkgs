@@ -2,16 +2,7 @@ package database
 
 import "fmt"
 
-func (db *DB) CreateSchema() error {
-	if err := db.OptimizeForBulkWrites(); err != nil {
-		return err
-	}
-
-	schema := `
-	CREATE TABLE IF NOT EXISTS schema_info (
-		version INTEGER NOT NULL
-	);
-
+const indexSchema = `
 	CREATE TABLE IF NOT EXISTS branches (
 		id INTEGER PRIMARY KEY,
 		name TEXT NOT NULL,
@@ -107,7 +98,19 @@ func (db *DB) CreateSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_dependency_snapshots_name ON dependency_snapshots(name);
 	CREATE INDEX IF NOT EXISTS idx_dependency_snapshots_ecosystem ON dependency_snapshots(ecosystem);
 	CREATE INDEX IF NOT EXISTS idx_dependency_snapshots_purl ON dependency_snapshots(purl);
+`
 
+func (db *DB) CreateSchema() error {
+	if err := db.OptimizeForBulkWrites(); err != nil {
+		return err
+	}
+
+	schema := `
+	CREATE TABLE IF NOT EXISTS schema_info (
+		version INTEGER NOT NULL
+	);
+
+` + indexSchema + `
 	CREATE TABLE IF NOT EXISTS packages (
 		id INTEGER PRIMARY KEY,
 		purl TEXT NOT NULL,

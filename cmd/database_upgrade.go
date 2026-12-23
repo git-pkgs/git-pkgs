@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -17,30 +16,16 @@ func openDatabaseForRepository(repo *git.Repository) (*database.DB, error) {
 }
 
 func removeRepositoryDatabaseBranch(repo *git.Repository, branchName string, warn io.Writer) error {
-	removedDuringRebuild := false
-	db, _, err := openRepositoryDatabaseWithPreparation(repo, io.Discard, true, func(previous *database.DB) error {
-		if err := previous.RemoveBranch(branchName); err != nil {
-			return err
-		}
-		removedDuringRebuild = true
-		return nil
-	})
-	if err != nil {
-		var unresolvableBranch *unresolvableTrackedBranchError
-		if removedDuringRebuild && errors.As(err, &unresolvableBranch) {
-			_, _ = fmt.Fprintf(warn,
-				"warning: rebuilding remaining branches failed: %s; run 'git pkgs branch remove %s' or restore that ref\n",
-				err, unresolvableBranch.name)
-			return nil
-		}
+	pending, err := database.RemoveTrackedBranch(repo.DatabasePath(), branchName)
+	if err != nil || !pending {
 		return err
 	}
-	defer func() { _ = db.Close() }()
-
-	if removedDuringRebuild {
+	db, err := openDatabaseForRepository(repo)
+	if err != nil {
+		_, _ = fmt.Fprintf(warn, "warning: removed branch %q, but the remaining index still needs a rebuild: %v\n", branchName, err)
 		return nil
 	}
-	return db.RemoveBranch(branchName)
+	return db.Close()
 }
 
 func describeUpgradeResult(result database.UpgradeResult, subject string) string {
@@ -90,46 +75,36 @@ func openRepositoryDatabase(
 	output io.Writer,
 	quiet bool,
 ) (*database.DB, database.UpgradeResult, error) {
-	return openRepositoryDatabaseWithPreparation(repo, output, quiet, nil)
-}
-
-func openRepositoryDatabaseWithPreparation(
-	repo *git.Repository,
-	output io.Writer,
-	quiet bool,
-	preparePrevious func(*database.DB) error,
-) (*database.DB, database.UpgradeResult, error) {
 	return database.OpenWithRebuild(repo.DatabasePath(), func(previous, replacement *database.DB) error {
-		if preparePrevious != nil {
-			if err := preparePrevious(previous); err != nil {
-				return err
-			}
-		}
-
 		branches, err := previous.GetBranches()
 		if err != nil {
 			return fmt.Errorf("reading tracked branches: %w", err)
 		}
-		if len(branches) == 0 {
-			branch, err := repo.CurrentBranch()
-			if err != nil {
-				return fmt.Errorf("finding a branch to rebuild: %w", err)
-			}
-			branches = []database.BranchInfo{{Name: branch}}
-		}
-
 		ecosystemFilter, err := repo.EcosystemFilter()
 		if err != nil {
 			return fmt.Errorf("loading ecosystem config: %w", err)
 		}
 
-		if !quiet {
-			_, _ = fmt.Fprintln(output, "Database index is out of date. Rebuilding it now...")
-		}
+		announced := false
 		sort.Slice(branches, func(i, j int) bool {
 			return branches[i].ID < branches[j].ID
 		})
 		for _, branch := range branches {
+			// On-demand snapshots have no tracked tip. The next query recreates them.
+			if branch.LastAnalyzedSHA == "" {
+				if _, err := replacement.GetOrCreateBranch(branch.Name); err != nil {
+					return err
+				}
+				continue
+			}
+			if !announced {
+				if !quiet {
+					_, _ = fmt.Fprintln(output, "Database index is out of date. Rebuilding it now...")
+				} else if upgradeNotice != nil {
+					_, _ = fmt.Fprintln(upgradeNotice, "Rebuilding database index...")
+				}
+				announced = true
+			}
 			revision, err := rebuildRevision(repo, branch)
 			if err != nil {
 				return err
@@ -150,14 +125,6 @@ func openRepositoryDatabaseWithPreparation(
 	})
 }
 
-type unresolvableTrackedBranchError struct {
-	name string
-}
-
-func (e *unresolvableTrackedBranchError) Error() string {
-	return fmt.Sprintf("tracked branch %q cannot be resolved", e.name)
-}
-
 func rebuildRevision(repo *git.Repository, branch database.BranchInfo) (string, error) {
 	if rebuildCommitExists(repo, branch.Name) {
 		return branch.Name, nil
@@ -165,7 +132,7 @@ func rebuildRevision(repo *git.Repository, branch database.BranchInfo) (string, 
 	if branch.LastAnalyzedSHA != "" && rebuildCommitExists(repo, branch.LastAnalyzedSHA) {
 		return branch.LastAnalyzedSHA, nil
 	}
-	return "", &unresolvableTrackedBranchError{name: branch.Name}
+	return "", fmt.Errorf("tracked branch %q cannot be resolved", branch.Name)
 }
 
 func rebuildCommitExists(repo *git.Repository, revision string) bool {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -19,7 +20,8 @@ const (
 )
 
 var (
-	Color ColorOutput
+	upgradeNotice io.Writer
+	Color         ColorOutput
 	// UsePager enables pager for long output
 	UsePager bool
 	// pagerCleanup holds the cleanup function for the active pager
@@ -141,6 +143,10 @@ func Dim(text string) string {
 
 // SetupOutput configures colour and pager for a command
 func SetupOutput(cmd *cobra.Command) {
+	upgradeNotice = nil
+	if quiet, _ := cmd.Flags().GetBool("quiet"); !quiet {
+		upgradeNotice = cmd.ErrOrStderr()
+	}
 	c, _ := cmd.Flags().GetString("color")
 	Color = parseColor(c)
 	UsePager, _ = cmd.Flags().GetBool("pager")
@@ -150,6 +156,7 @@ func SetupOutput(cmd *cobra.Command) {
 
 // CleanupOutput tears down the pager if one is active
 func CleanupOutput() {
+	upgradeNotice = nil
 	if pagerCleanup != nil {
 		pagerCleanup()
 		pagerCleanup = nil

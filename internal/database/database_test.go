@@ -1418,3 +1418,71 @@ func TestSchemaIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestUpgradeWithActiveReader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pkgs.sqlite3")
+	reader, err := database.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	if _, err := reader.Exec("INSERT INTO branches(name) VALUES ('old'); PRAGMA user_version = 2147483647; BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	checkBranch := func(db *database.DB, want string) {
+		t.Helper()
+		var name string
+		if err := db.QueryRow("SELECT name FROM branches").Scan(&name); err != nil || name != want {
+			t.Fatalf("branch = %q, want %q: %v", name, want, err)
+		}
+	}
+	checkBranch(reader, "old")
+	db, _, err := database.OpenWithRebuild(path, func(_, replacement *database.DB) error {
+		_, err := replacement.GetOrCreateBranch("new")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	checkBranch(reader, "old")
+	checkBranch(db, "new")
+	if _, err := reader.Exec("COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	checkBranch(reader, "new")
+	var integrity string
+	if err := reader.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity check = %q: %v", integrity, err)
+	}
+}
+
+func TestOpenCurrentReadOnlyDatabase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix directory permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pkgs.sqlite3")
+	db, err := database.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0755) }()
+	db, err = database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.GetBranches(); err != nil {
+		t.Fatal(err)
+	}
+}

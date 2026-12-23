@@ -113,7 +113,7 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 The database stores its schema version in `schema_info` and its indexed-data version in SQLite's `user_version`. Commands upgrade an older database when they open it, without prompting for input.
 
-Schema migrations run in one transaction. An indexed-data version change means the current parsers must process the Git history again. In that case, git-pkgs creates a database beside the existing file and reindexes every tracked branch. It copies notes and enrichment caches to the replacement, then swaps files after the rebuild succeeds. A failed rebuild leaves the existing database in place. `git pkgs upgrade` runs this path directly.
+Schema migrations run in one transaction. When the index needs a rebuild, git-pkgs starts a separate SQLite write transaction and checks the index version again in case another process finished the work. It reindexes tracked branches in a temporary database, then replaces the derived tables and updates `user_version` together. If the rebuild fails, the old index stays in place and the next command retries. Notes and enrichment caches stay in the original database throughout.
 
 Increment `SchemaVersion` and add a migration for schema changes. Increment `IndexVersion` when a parser or indexer change affects stored history, even if the schema stays the same. Keep parser-derived data out of schema migrations; the index rebuild supplies it.
 

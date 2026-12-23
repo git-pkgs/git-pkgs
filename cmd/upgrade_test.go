@@ -386,3 +386,119 @@ func TestUpgradeInShallowCheckout(t *testing.T) {
 		t.Fatalf("missing dependency at shallow boundary: %s", stdout)
 	}
 }
+
+func TestUpgradeDetachedSnapshotCache(t *testing.T) {
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", `{"dependencies":{"express":"4.0.0"}}`, "Add dependency")
+	for _, args := range [][]string{{"checkout", "--detach"}, {"branch", "-D", "main"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	defer chdir(t, dir)()
+	path := filepath.Join(dir, ".git", "pkgs.sqlite3")
+	if _, _, err := runCmd(t, "sbom", "--skip-enrichment"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO packages(purl, ecosystem, name, license, enriched_at)
+		VALUES ('pkg:npm/express', 'npm', 'express', 'MIT', CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []int{17, 18} {
+		for _, args := range [][]string{{"licenses", "--offline"}, {"sbom", "--skip-enrichment"}, {"integrity"}} {
+			t.Run(fmt.Sprintf("%d/%s", version, args[0]), func(t *testing.T) {
+				setTestDatabaseSchemaVersion(t, path, version)
+				out, stderr, err := runCmd(t, args...)
+				if err != nil {
+					t.Fatalf("%s: %v: %s", args[0], err, stderr)
+				}
+				if args[0] == "licenses" && !strings.Contains(out, "MIT") {
+					t.Fatalf("lost cached license: %s", out)
+				}
+				db, err := database.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = db.Close() }()
+				var count int
+				if err := db.QueryRow(`SELECT count(*) FROM dependency_snapshots WHERE name = 'express'`).Scan(&count); err != nil || count != 1 {
+					t.Fatalf("expected recreated snapshot, got %d: %v", count, err)
+				}
+			})
+		}
+	}
+}
+
+func TestRemoveLastBranchDuringUpgrade(t *testing.T) {
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", packageJSON, "Add manifest")
+	defer chdir(t, dir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".git", "pkgs.sqlite3")
+	setTestDatabaseSchemaVersion(t, path, 17)
+	if _, _, err := runCmd(t, "branch", "remove", "main"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if branches, err := db.GetBranches(); err != nil || len(branches) != 0 {
+		t.Fatalf("remaining branches: %v, %v", branches, err)
+	}
+}
+
+func TestConcurrentUpgradeProcesses(t *testing.T) {
+	const helper = "GIT_PKGS_TEST_UPGRADE_CHILD"
+	if os.Getenv(helper) == "1" {
+		out, stderr, err := runCmd(t, "list", "--format", "json")
+		if err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, "express") {
+			t.Fatalf("list: %v, %s, %s", err, stderr, out)
+		}
+		fmt.Print(stderr)
+		return
+	}
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", packageJSON, "Add manifest")
+	defer chdir(t, dir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	setTestDatabaseSchemaVersion(t, filepath.Join(dir, ".git", "pkgs.sqlite3"), 17)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var processes []*exec.Cmd
+	var outputs [2]strings.Builder
+	for i := range outputs {
+		child := exec.Command(executable, "-test.run=^TestConcurrentUpgradeProcesses$")
+		child.Env = append(os.Environ(), helper+"=1")
+		child.Stdout = &outputs[i]
+		child.Stderr = &outputs[i]
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		processes = append(processes, child)
+	}
+	var notices int
+	for i, child := range processes {
+		if err := child.Wait(); err != nil {
+			t.Errorf("list: %v: %s", err, outputs[i].String())
+		}
+		notices += strings.Count(outputs[i].String(), "Rebuilding database index")
+	}
+	if notices != 1 {
+		t.Fatalf("got %d rebuild notices, want one", notices)
+	}
+}

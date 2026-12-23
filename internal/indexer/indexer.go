@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"slices"
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/analyzer"
@@ -194,7 +193,7 @@ func (idx *Indexer) Run() (*Result, error) {
 			}
 
 			// Git treats shallow boundaries as roots even though the object lists parents.
-			if slices.Contains(shallow, hash) {
+			if shallow[hash] {
 				commit.ParentHashes = nil
 			}
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)

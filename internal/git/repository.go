@@ -162,8 +162,16 @@ func (r *Repository) CommitObject(hash plumbing.Hash) (*object.Commit, error) {
 	return r.repo.CommitObject(hash)
 }
 
-func (r *Repository) ShallowCommits() ([]plumbing.Hash, error) {
-	return r.repo.Storer.Shallow()
+func (r *Repository) ShallowCommits() (map[plumbing.Hash]bool, error) {
+	hashes, err := r.repo.Storer.Shallow()
+	if err != nil {
+		return nil, err
+	}
+	shallow := make(map[plumbing.Hash]bool, len(hashes))
+	for _, hash := range hashes {
+		shallow[hash] = true
+	}
+	return shallow, nil
 }
 
 // Tags returns a map of commit SHA to tag names for all tags in the repository.

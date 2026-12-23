@@ -64,6 +64,14 @@ func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
 	}
 	defer func() { _ = conn.Close() }()
 
+	var schema, index int
+	if err := conn.QueryRowContext(ctx, "SELECT version, user_version FROM schema_info, pragma_user_version LIMIT 1").Scan(&schema, &index); err != nil {
+		return result, fmt.Errorf("reading database versions: %w", err)
+	}
+	if schema == SchemaVersion && index == IndexVersion {
+		return UpgradeResult{FromSchemaVersion: schema, ToSchemaVersion: schema, FromIndexVersion: index, ToIndexVersion: index}, nil
+	}
+
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", migrationBusyTimeoutMS)); err != nil {
 		return result, fmt.Errorf("setting migration lock timeout: %w", err)
 	}

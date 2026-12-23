@@ -194,31 +194,35 @@ func (db *DB) GetBranches() ([]BranchInfo, error) {
 	return branches, rows.Err()
 }
 
-func (db *DB) RemoveBranch(name string) error {
-	// Get branch ID
-	var branchID int64
-	err := db.QueryRow("SELECT id FROM branches WHERE name = ?", name).Scan(&branchID)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("branch %q not found", name)
+// RemoveTrackedBranch allows removal even when a missing ref prevents rebuilding.
+func RemoveTrackedBranch(path, name string) (bool, error) {
+	db, result, err := openAndUpgrade(path)
+	if err != nil {
+		return false, err
 	}
+	defer func() { _ = db.Close() }()
+	return result.RequiresRebuild(), db.RemoveBranch(name)
+}
+
+func (db *DB) RemoveBranch(name string) error {
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-
-	// Delete branch_commits entries (this doesn't delete the commits themselves,
-	// as they may be shared with other branches)
-	_, err = db.Exec("DELETE FROM branch_commits WHERE branch_id = ?", branchID)
-	if err != nil {
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("DELETE FROM branch_commits WHERE branch_id = (SELECT id FROM branches WHERE name = ?)", name); err != nil {
 		return fmt.Errorf("deleting branch commits: %w", err)
 	}
-
-	// Delete the branch record
-	_, err = db.Exec("DELETE FROM branches WHERE id = ?", branchID)
+	result, err := tx.Exec("DELETE FROM branches WHERE name = ?", name)
 	if err != nil {
 		return fmt.Errorf("deleting branch: %w", err)
 	}
-
-	return nil
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count == 0 {
+		return fmt.Errorf("branch %q not found", name)
+	}
+	return tx.Commit()
 }
 
 func (db *DB) GetLastSnapshot(branchID int64) (map[string]SnapshotInfo, error) {

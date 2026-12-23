@@ -667,7 +667,7 @@ git pkgs hooks --uninstall  # remove hooks
 
 ### Upgrading
 
-After updating git-pkgs, the first command that opens an existing database upgrades it automatically. Schema-only changes are applied in place. If a parser or another indexing change requires fresh historical data, git-pkgs builds a replacement database, reindexes every tracked branch, and installs it after the rebuild succeeds. Notes and cached package, version, and vulnerability data are preserved.
+After you update git-pkgs, the first command that opens an existing database upgrades it automatically. If a parser or indexer change affects stored history, git-pkgs reindexes tracked branches in a temporary database and updates the index in one transaction. Notes and enrichment caches stay in place. Commands that created snapshots on demand without `git pkgs init` regenerate them as needed.
 
 The upgrade does not prompt for input, so the same path works in hooks and CI. Run this command to perform the work before another command needs the database:
 
