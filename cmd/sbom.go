@@ -34,7 +34,7 @@ The SBOM includes all dependencies and optionally enriched license information.`
 	sbomCmd.Flags().StringP("ecosystem", "e", "", "Filter by ecosystem")
 	sbomCmd.Flags().String("name", "", "Project name (default: git directory name)")
 	sbomCmd.Flags().String("version", "", "Project version")
-	sbomCmd.Flags().Bool("skip-enrichment", false, "Skip license and ancestry enrichment from ecosyste.ms")
+	sbomCmd.Flags().Bool("skip-enrichment", false, "Skip license, source repository and ancestry enrichment from ecosyste.ms")
 	addPURLFormatFlag(sbomCmd)
 	parent.AddCommand(sbomCmd)
 }
@@ -92,7 +92,7 @@ func runSBOM(cmd *cobra.Command, args []string) error {
 		}
 		if enriched.ancestryUnavailable {
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
-				"Warning: database schema predates the repository ancestry cache; run 'git pkgs upgrade' to include pedigree ancestors")
+				"Warning: database schema predates the repository ancestry cache; run 'git pkgs upgrade' to include source repositories and pedigree ancestors")
 		}
 	}
 
@@ -111,6 +111,7 @@ func runSBOM(cmd *cobra.Command, args []string) error {
 	doc := buildSBOM(
 		components,
 		enriched.licenses,
+		enriched.repositories,
 		enriched.ancestors,
 		projectName,
 		projectVersion,
@@ -152,6 +153,7 @@ func sbomFormat(sbomType, format string) (sbom.Format, error) {
 func buildSBOM(
 	components []sbomComponent,
 	licenses map[string]string,
+	repositories map[string]string,
 	ancestors map[string][]sbom.Ancestor,
 	name, ver string,
 	projectLicenseData projectLicenses,
@@ -199,6 +201,13 @@ func buildSBOM(
 			p.ExternalRefs = []sbom.ExternalRef{{
 				Category: "PACKAGE_MANAGER", Type: "purl", Locator: purlStr,
 			}}
+		}
+		if repository := repositories[purlStr]; repository != "" {
+			// Only CycloneDX has a reference type for source repositories.
+			// The SPDX encoder leaves this one out.
+			p.ExternalRefs = append(p.ExternalRefs, sbom.ExternalRef{
+				Category: "OTHER", Type: "vcs", Locator: repository,
+			})
 		}
 		if lic := licenses[purlStr]; lic != "" {
 			p.LicenseConcluded = lic
@@ -454,6 +463,7 @@ func sbomDependencyPackageKey(dep database.Dependency) string {
 // sbomEnrichment holds enrichment results keyed by component PURL.
 type sbomEnrichment struct {
 	licenses            map[string]string
+	repositories        map[string]string
 	ancestors           map[string][]sbom.Ancestor
 	packageFallbacks    int
 	ancestryUnavailable bool
@@ -461,23 +471,32 @@ type sbomEnrichment struct {
 
 // sbomPackageData is the package-level enrichment for one package PURL.
 type sbomPackageData struct {
-	license string
-	parent  *database.RepositoryParent
+	license    string
+	repository string
+	parent     *database.RepositoryParent
 }
 
-func enrichSBOMPackages(db *database.DB, deps []database.Dependency) (sbomEnrichment, error) {
+// packagePURLsForDependencies returns the distinct package PURLs to look up for
+// deps, and the first dependency of each.
+func packagePURLsForDependencies(deps []database.Dependency) ([]string, map[string]database.Dependency) {
 	purls := make([]string, 0, len(deps))
 	purlToDep := make(map[string]database.Dependency)
-	seen := make(map[string]bool)
 	for _, d := range deps {
 		purlStr := licensePackagePURLForDependency(d)
-		if purlStr == "" || seen[purlStr] {
+		if purlStr == "" {
 			continue
 		}
-		seen[purlStr] = true
+		if _, seen := purlToDep[purlStr]; seen {
+			continue
+		}
 		purls = append(purls, purlStr)
 		purlToDep[purlStr] = d
 	}
+	return purls, purlToDep
+}
+
+func enrichSBOMPackages(db *database.DB, deps []database.Dependency) (sbomEnrichment, error) {
+	purls, purlToDep := packagePURLsForDependencies(deps)
 	if len(purls) == 0 {
 		return sbomEnrichment{}, nil
 	}
@@ -498,10 +517,25 @@ func enrichSBOMPackages(db *database.DB, deps []database.Dependency) (sbomEnrich
 	licenses, packageFallbacks := selectSBOMLicenses(deps, packageLicenses, versionLicenses)
 	return sbomEnrichment{
 		licenses:            licenses,
+		repositories:        selectSBOMRepositories(deps, packageData),
 		ancestors:           selectSBOMAncestors(deps, packageData),
 		packageFallbacks:    packageFallbacks,
 		ancestryUnavailable: packageErr == nil && !ancestryCached,
 	}, errors.Join(packageErr, versionErr)
+}
+
+func selectSBOMRepositories(deps []database.Dependency, packageData map[string]sbomPackageData) map[string]string {
+	repositories := make(map[string]string)
+	for _, dep := range deps {
+		componentPURL := sbomPURLForDependency(dep)
+		if componentPURL == "" {
+			continue
+		}
+		if repository := packageData[licensePackagePURLForDependency(dep)].repository; repository != "" {
+			repositories[componentPURL] = repository
+		}
+	}
+	return repositories
 }
 
 func selectSBOMAncestors(deps []database.Dependency, packageData map[string]sbomPackageData) map[string][]sbom.Ancestor {
@@ -568,8 +602,8 @@ func selectSBOMLicenses(
 }
 
 // getSBOMPackageData returns package-level enrichment keyed by package PURL.
-// When the database cannot cache repository parents, it returns no parents and
-// reports ancestryCached as false.
+// When the database cannot cache repository parents, it returns no repositories
+// or parents and reports ancestryCached as false.
 func getSBOMPackageData(
 	db *database.DB,
 	purls []string,
@@ -605,6 +639,7 @@ func getSBOMPackageData(
 			}
 			data := sbomPackageData{license: cachedPackage.License}
 			if cachedParent != nil {
+				data.repository = cachedParent.RepositoryURL
 				data.parent = cachedParent.Parent
 			}
 			result[purlStr] = data
@@ -635,6 +670,7 @@ func getSBOMPackageData(
 		if pkg != nil {
 			data.license = pkg.License
 			if ancestryCached {
+				data.repository = pkg.Repository
 				data.parent = databaseRepositoryParent(pkg.RepositoryParent)
 			}
 		}
@@ -645,7 +681,8 @@ func getSBOMPackageData(
 			_ = db.SavePackageEnrichment(purlStr, dep.Ecosystem, dep.Name, pkg.LatestVersion, pkg.License, pkg.RegistryURL, pkg.Source)
 			if ancestryCached {
 				parentsToSave = append(parentsToSave, database.PackageRepositoryParentData{
-					PURL: purlStr, Ecosystem: dep.Ecosystem, Name: dep.Name, Parent: data.parent,
+					PURL: purlStr, Ecosystem: dep.Ecosystem, Name: dep.Name,
+					RepositoryURL: data.repository, Parent: data.parent,
 				})
 			}
 		}
