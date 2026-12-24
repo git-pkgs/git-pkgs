@@ -414,7 +414,9 @@ func (idx *Indexer) collectCommits(branch string, sinceSHA string) ([]plumbing.H
 		revRange = branch
 	}
 
-	cmd := exec.Command("git", "rev-list", "--reverse", revRange)
+	// The trailing "--" keeps a branch that shares its name with a file or
+	// directory in the working tree from being ambiguous.
+	cmd := exec.Command("git", "rev-list", "--reverse", revRange, "--")
 	cmd.Dir = idx.repo.WorkDir()
 
 	output, err := cmd.Output()

@@ -1,6 +1,7 @@
 package cmd_test
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,12 @@ func TestUpgradeReindexesEveryTrackedBranch(t *testing.T) {
 	}
 	setTestDatabaseSchemaVersion(t, repoDir, database.SchemaVersion-1, true)
 	upgradeTestGit(t, repoDir, "branch", "-D", "gone")
+
+	// A directory with the name of a tracked branch must not make the
+	// branch name ambiguous to git.
+	if err := os.Mkdir(filepath.Join(repoDir, "alpha"), 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	stdout, stderr, err := runCmd(t, "upgrade")
 	if err != nil {

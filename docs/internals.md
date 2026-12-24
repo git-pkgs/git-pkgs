@@ -111,7 +111,7 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 ## Schema Upgrades
 
-The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from scratch. The rebuild reindexes every branch that was tracked, default branch first so it stays the default. A tracked branch that has since been deleted from the repository is dropped with a warning.
+The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from scratch. The rebuild reindexes every branch that was tracked, default branch first so it stays the default. Another tracked branch that has since been deleted from the repository is dropped with a warning. The default branch has to exist for the upgrade to run.
 
 ## Point-in-Time Reconstruction
 
