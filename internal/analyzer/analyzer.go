@@ -122,6 +122,14 @@ func (a *Analyzer) ClearBlobCache() {
 	a.blobCache = make(map[string]*manifests.ParseResult)
 }
 
+// DropCachedDiff removes the prefetched diff of a commit, so AnalyzeCommit
+// compares the trees itself.
+func (a *Analyzer) DropCachedDiff(sha string) {
+	a.diffMu.Lock()
+	delete(a.diffCache, sha)
+	a.diffMu.Unlock()
+}
+
 // ClearDiffCache replaces the diffCache with a fresh empty map,
 // allowing the GC to reclaim all cached diff entries.
 func (a *Analyzer) ClearDiffCache() {
