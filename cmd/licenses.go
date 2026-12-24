@@ -272,6 +272,46 @@ type licenseTarget struct {
 	resolved      database.Dependency
 	versionedPURL string
 	ambiguous     bool
+	// offRegistry targets are reported with no registry lookup.
+	offRegistry bool
+}
+
+// identity is the PURL a target is reported and deduplicated under.
+func (target licenseTarget) identity() string {
+	if target.offRegistry {
+		return target.resolved.PURL
+	}
+	return target.lookupPURL
+}
+
+func resolvedLicenseTarget(dependency database.Dependency) licenseTarget {
+	target := licenseTarget{dependency: dependency, resolved: dependency}
+	if isOffRegistryPURL(dependency.PURL) {
+		target.offRegistry = true
+		return target
+	}
+	target.lookupPURL = licensePackagePURLForDependency(dependency)
+	target.versionedPURL = versionedPURLForDependency(dependency)
+	return target
+}
+
+// isLicenseInstance reports whether a dependency row is an installed package.
+// A Git dependency in a v1 npm lockfile has no version.
+func isLicenseInstance(dependency database.Dependency) bool {
+	if isResolvedDependency(dependency) {
+		return true
+	}
+	return isOffRegistryPURL(dependency.PURL) &&
+		hasResolvedRequirement(dependency.Ecosystem, dependency.ManifestKind)
+}
+
+// licenseInstanceID is the versioned PURL of a registry package and the stored
+// PURL of a Git or tarball dependency.
+func licenseInstanceID(dependency database.Dependency) string {
+	if isOffRegistryPURL(dependency.PURL) {
+		return dependency.PURL
+	}
+	return versionedPURLForDependency(dependency)
 }
 
 func selectLicenseTargets(deps []database.Dependency, selection string) []licenseTarget {
@@ -309,39 +349,33 @@ func directLicenseTargets(deps []database.Dependency) ([]licenseTarget, map[stri
 
 	for _, dependency := range directLicenseDependencies(deps) {
 		target := licenseTargetForDirectDependency(dependency, candidatesByLocation)
-		key := target.lookupPURL + "\x00" + dependency.ManifestPath
-		if target.lookupPURL == "" || seenTargets[key] {
+		key := target.identity() + "\x00" + dependency.ManifestPath
+		if target.identity() == "" || seenTargets[key] {
 			continue
 		}
 		seenTargets[key] = true
 		targets = append(targets, target)
-		if target.versionedPURL != "" {
+		if target.versionedPURL != "" || target.offRegistry {
 			directInstances[licenseResolvedInstanceKey(target.resolved)] = true
 		}
 	}
 
 	for _, dependency := range deps {
-		if !dependency.Direct || !isResolvedDependency(dependency) {
+		if !dependency.Direct || !isLicenseInstance(dependency) {
 			continue
 		}
-		versionedPURL := versionedPURLForDependency(dependency)
 		instanceKey := licenseResolvedInstanceKey(dependency)
-		if versionedPURL == "" || directInstances[instanceKey] {
+		if licenseInstanceID(dependency) == "" || directInstances[instanceKey] {
 			continue
 		}
-		lookupPURL := licensePackagePURLForDependency(dependency)
-		key := lookupPURL + "\x00" + dependency.ManifestPath
-		if lookupPURL == "" || seenTargets[key] {
+		target := resolvedLicenseTarget(dependency)
+		key := target.identity() + "\x00" + dependency.ManifestPath
+		if target.identity() == "" || seenTargets[key] {
 			continue
 		}
 		seenTargets[key] = true
 		directInstances[instanceKey] = true
-		targets = append(targets, licenseTarget{
-			lookupPURL:    lookupPURL,
-			dependency:    dependency,
-			resolved:      dependency,
-			versionedPURL: versionedPURL,
-		})
+		targets = append(targets, target)
 	}
 
 	return targets, directInstances
@@ -351,46 +385,41 @@ func licenseTargetForDirectDependency(
 	dependency database.Dependency,
 	candidatesByLocation map[string]map[string]database.Dependency,
 ) licenseTarget {
-	target := licenseTarget{
-		lookupPURL: licensePackagePURLForDependency(dependency),
-		dependency: dependency,
-	}
-	if isResolvedDependency(dependency) {
-		target.resolved = dependency
-		target.versionedPURL = versionedPURLForDependency(dependency)
-		return target
+	if isLicenseInstance(dependency) {
+		return resolvedLicenseTarget(dependency)
 	}
 
-	versionedPURL, resolved, ambiguous := resolvedLicenseCandidate(
+	instanceID, resolved, ambiguous := resolvedLicenseCandidate(
 		candidatesByLocation[licenseDependencyLocation(dependency)],
 	)
-	target.resolved = resolved
-	target.versionedPURL = versionedPURL
-	target.ambiguous = ambiguous
-	return target
+	if isOffRegistryPURL(resolved.PURL) {
+		return licenseTarget{dependency: dependency, resolved: resolved, offRegistry: true}
+	}
+	return licenseTarget{
+		lookupPURL:    licensePackagePURLForDependency(dependency),
+		dependency:    dependency,
+		resolved:      resolved,
+		versionedPURL: instanceID,
+		ambiguous:     ambiguous,
+	}
 }
 
 func indirectLicenseTargets(deps []database.Dependency, directInstances map[string]bool) []licenseTarget {
 	targets := make([]licenseTarget, 0)
 	seen := make(map[string]bool)
 	for _, dependency := range deps {
-		if !isResolvedDependency(dependency) || dependency.Direct ||
+		if !isLicenseInstance(dependency) || dependency.Direct ||
 			directInstances[licenseResolvedInstanceKey(dependency)] {
 			continue
 		}
-		versionedPURL := versionedPURLForDependency(dependency)
-		lookupPURL := licensePackagePURLForDependency(dependency)
-		key := versionedPURL + "\x00" + dependency.ManifestPath
-		if versionedPURL == "" || lookupPURL == "" || seen[key] {
+		instanceID := licenseInstanceID(dependency)
+		target := resolvedLicenseTarget(dependency)
+		key := instanceID + "\x00" + dependency.ManifestPath
+		if instanceID == "" || target.identity() == "" || seen[key] {
 			continue
 		}
 		seen[key] = true
-		targets = append(targets, licenseTarget{
-			lookupPURL:    lookupPURL,
-			dependency:    dependency,
-			resolved:      dependency,
-			versionedPURL: versionedPURL,
-		})
+		targets = append(targets, target)
 	}
 	return targets
 }
@@ -400,27 +429,27 @@ func resolvedLicenseCandidatesByLocation(
 ) map[string]map[string]database.Dependency {
 	candidatesByLocation := make(map[string]map[string]database.Dependency)
 	for _, dependency := range deps {
-		if !isResolvedDependency(dependency) {
+		if !isLicenseInstance(dependency) {
 			continue
 		}
-		versionedPURL := versionedPURLForDependency(dependency)
-		if versionedPURL == "" {
+		instanceID := licenseInstanceID(dependency)
+		if instanceID == "" {
 			continue
 		}
 		location := licenseDependencyLocation(dependency)
 		if candidatesByLocation[location] == nil {
 			candidatesByLocation[location] = make(map[string]database.Dependency)
 		}
-		existing, ok := candidatesByLocation[location][versionedPURL]
+		existing, ok := candidatesByLocation[location][instanceID]
 		if !ok || (dependency.Direct && !existing.Direct) {
-			candidatesByLocation[location][versionedPURL] = dependency
+			candidatesByLocation[location][instanceID] = dependency
 		}
 	}
 	return candidatesByLocation
 }
 
 func licenseResolvedInstanceKey(dependency database.Dependency) string {
-	return versionedPURLForDependency(dependency) + "\x00" + path.Dir(dependency.ManifestPath)
+	return licenseInstanceID(dependency) + "\x00" + path.Dir(dependency.ManifestPath)
 }
 
 func licenseTargetPackagePURLs(targets []licenseTarget) []string {
@@ -447,8 +476,14 @@ func resolvedLicenseTargetDependencies(targets []licenseTarget) []database.Depen
 	return dependencies
 }
 
+const (
+	licenseTextNoVersion   = "no resolved version (add a lockfile)"
+	licenseTextOffRegistry = "installed from Git or a tarball URL"
+)
+
 func warnUnresolvedLicenseTextTargets(cmd *cobra.Command, targets []licenseTarget) {
-	skippedByManifest := make(map[string][]string)
+	type skip struct{ manifest, reason string }
+	skipped := make(map[skip][]string)
 	for _, target := range targets {
 		if target.versionedPURL != "" {
 			continue
@@ -456,19 +491,28 @@ func warnUnresolvedLicenseTextTargets(cmd *cobra.Command, targets []licenseTarge
 		if !hasArtifactRegistry(target.dependency.Ecosystem) {
 			continue
 		}
-		manifest := target.dependency.ManifestPath
-		skippedByManifest[manifest] = append(skippedByManifest[manifest], target.dependency.Name)
+		key := skip{target.dependency.ManifestPath, licenseTextNoVersion}
+		if target.offRegistry {
+			key.reason = licenseTextOffRegistry
+		}
+		skipped[key] = append(skipped[key], target.dependency.Name)
 	}
-	manifests := make([]string, 0, len(skippedByManifest))
-	for manifest := range skippedByManifest {
-		manifests = append(manifests, manifest)
+	keys := make([]skip, 0, len(skipped))
+	for key := range skipped {
+		keys = append(keys, key)
 	}
-	sort.Strings(manifests)
-	for _, manifest := range manifests {
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].manifest != keys[j].manifest {
+			return keys[i].manifest < keys[j].manifest
+		}
+		return keys[i].reason < keys[j].reason
+	})
+	for _, key := range keys {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
-			"Warning: --license-text skipped %s from %s: no resolved version (add a lockfile)\n",
-			strings.Join(skippedByManifest[manifest], ", "),
-			manifest,
+			"Warning: --license-text skipped %s from %s: %s\n",
+			strings.Join(skipped[key], ", "),
+			key.manifest,
+			key.reason,
 		)
 	}
 }
@@ -574,6 +618,10 @@ func buildLicenseInfos(
 		)
 		if ambiguousFallback {
 			result.ambiguousFallbacks = append(result.ambiguousFallbacks, target.lookupPURL)
+		}
+		if target.offRegistry {
+			info.PURL = target.resolved.PURL
+			info.Version = target.resolved.Requirement
 		}
 		if licenseScans != nil {
 			if scan, ok := licenseScans[target.versionedPURL]; ok {
@@ -995,6 +1043,14 @@ func computeLicenseDrift(db *database.DB, deps []database.Dependency, offline bo
 
 	seenDeps := make(map[string]bool)
 	for _, dep := range deps {
+		if isOffRegistryPURL(dep.PURL) {
+			key := dep.PURL + "\x00" + dep.ManifestPath
+			if !seenDeps[key] {
+				seenDeps[key] = true
+				result.Summary.UnresolvedDependencies++
+			}
+			continue
+		}
 		packagePURL := licensePackagePURLForDependency(dep)
 		versionedPURL := versionedPURLForDependency(dep)
 		key := packagePURL + "\x00" + dep.Requirement + "\x00" + dep.ManifestPath
@@ -1052,6 +1108,9 @@ func licensePackagePURLForDependency(dep database.Dependency) string {
 	versionedPURL := versionedPURLForDependency(dep)
 	if versionedPURL != "" {
 		return packagePURLFromVersioned(versionedPURL)
+	}
+	if isOffRegistryPURL(dep.PURL) {
+		return ""
 	}
 	return purl.MakePURLString(dep.Ecosystem, dep.Name, "")
 }

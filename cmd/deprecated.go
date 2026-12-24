@@ -114,7 +114,7 @@ func runDeprecated(cmd *cobra.Command, args []string) error {
 }
 
 func versionedPURLForDependency(dep database.Dependency) string {
-	if dep.Requirement == "" {
+	if dep.Requirement == "" || isOffRegistryPURL(dep.PURL) {
 		return ""
 	}
 	if dep.PURL != "" {
@@ -127,6 +127,20 @@ func versionedPURLForDependency(dep database.Dependency) string {
 		}
 	}
 	return purl.MakePURLString(dep.Ecosystem, dep.Name, dep.Requirement)
+}
+
+// isOffRegistryPURL reports whether a PURL locates its package in a Git
+// repository or at a tarball URL. A registry lookup by name and version would
+// return a different package.
+func isOffRegistryPURL(purlStr string) bool {
+	if !strings.Contains(purlStr, "vcs_url=") && !strings.Contains(purlStr, "download_url=") {
+		return false
+	}
+	parsed, err := purl.Parse(purlStr)
+	if err != nil {
+		return false
+	}
+	return parsed.Qualifier("vcs_url") != "" || parsed.Qualifier("download_url") != ""
 }
 
 func isDefaultCargoIndex(purlType, registryURL string) bool {

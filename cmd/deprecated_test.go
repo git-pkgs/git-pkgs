@@ -49,6 +49,27 @@ func TestVersionedPURLForDependency(t *testing.T) {
 	})
 }
 
+func TestOffRegistryDependencyHasNoLookupPURL(t *testing.T) {
+	for _, dependencyPURL := range []string{
+		"pkg:npm/b@1.0.0?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Fb.git%402222222222222222222222222222222222222222",
+		"pkg:npm/c@2.0.0?download_url=https:%2F%2Fexample.org%2Fc.tgz",
+	} {
+		dep := database.Dependency{
+			PURL: dependencyPURL, Name: "b", Ecosystem: "npm", Requirement: "1.0.0",
+			ManifestKind: manifestKindLockfile,
+		}
+		if got := versionedPURLForDependency(dep); got != "" {
+			t.Errorf("versioned PURL for %s = %q, want none", dependencyPURL, got)
+		}
+		if got := licensePackagePURLForDependency(dep); got != "" {
+			t.Errorf("license lookup PURL for %s = %q, want none", dependencyPURL, got)
+		}
+		if got := sbomPURLForDependency(dep); got != dependencyPURL {
+			t.Errorf("SBOM PURL = %q, want %s", got, dependencyPURL)
+		}
+	}
+}
+
 func TestDeprecatedPackages(t *testing.T) {
 	purlToDeps := map[string][]database.Dependency{
 		"pkg:npm/request@2.88.2": {
