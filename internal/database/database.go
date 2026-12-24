@@ -69,8 +69,6 @@ func Replace(path, replacement string) error {
 	if err := os.Rename(replacement, path); err != nil {
 		return fmt.Errorf("replacing database: %w", err)
 	}
-	// The new database is in place, so the replace has succeeded. A log file
-	// still beside the old name holds nothing and is left to Remove.
 	_ = removeWALFiles(replacement)
 	return nil
 }

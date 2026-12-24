@@ -1,6 +1,7 @@
 package cmd_test
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -64,9 +65,60 @@ func TestUpgradeKeepsDatabaseWhenIndexingFails(t *testing.T) {
 	assertNoUpgradeFiles(t, dbPath)
 }
 
-// Each upgrade builds in a file of its own, so it neither reads nor removes
-// what another upgrade of the same repository is writing.
-func TestUpgradeLeavesAnotherUpgradesFilesAlone(t *testing.T) {
+func TestUpgradeKeepsEveryBranchWhenALaterOneFails(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "package.json", `{
+  "name": "example",
+  "dependencies": {"express": "4.18.2"}
+}`, "Add express")
+	upgradeTestGit(t, repoDir, "checkout", "-b", "feature")
+	addFileAndCommit(t, repoDir, "a.txt", "a", "Add a")
+	missing := getGitSHA(t, repoDir, "HEAD")
+	addFileAndCommit(t, repoDir, "b.txt", "b", "Add b")
+	upgradeTestGit(t, repoDir, "checkout", "main")
+
+	cleanup := chdir(t, repoDir)
+	defer cleanup()
+
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	if _, _, err := runCmd(t, "branch", "add", "feature"); err != nil {
+		t.Fatalf("branch add failed: %v", err)
+	}
+	const olderVersion = database.SchemaVersion - 1
+	setTestDatabaseSchemaVersion(t, repoDir, olderVersion, true)
+
+	// The branch still resolves, but its history can no longer be read.
+	if err := os.Remove(filepath.Join(repoDir, ".git", "objects", missing[:2], missing[2:])); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := runCmd(t, "upgrade")
+	if err == nil || !strings.Contains(err.Error(), `indexing branch "feature"`) {
+		t.Fatalf("upgrade error = %v, want it to name the feature branch", err)
+	}
+
+	dbPath := filepath.Join(repoDir, ".git", "pkgs.sqlite3")
+	if version, _, _ := upgradeTestState(t, dbPath); version != olderVersion {
+		t.Errorf("schema version after failed upgrade = %d, want %d", version, olderVersion)
+	}
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	branches, err := db.GetBranches()
+	if err != nil {
+		t.Fatalf("listing branches: %v", err)
+	}
+	if len(branches) != 2 {
+		t.Errorf("branches after failed upgrade = %+v, want main and feature", branches)
+	}
+	assertNoUpgradeFiles(t, dbPath)
+}
+
+func TestUpgradeRemovesFilesOfAnInterruptedUpgrade(t *testing.T) {
 	repoDir := createTestRepo(t)
 	addFileAndCommit(t, repoDir, "package.json", `{
   "name": "example",
@@ -81,31 +133,30 @@ func TestUpgradeLeavesAnotherUpgradesFilesAlone(t *testing.T) {
 	}
 	setTestDatabaseSchemaVersion(t, repoDir, database.SchemaVersion-1, true)
 
-	// The half-built database of an upgrade that is still running, or that
-	// was killed part way.
+	// The half-built database of an upgrade that was stopped with Ctrl-C.
 	dbPath := filepath.Join(repoDir, ".git", "pkgs.sqlite3")
-	otherPath := dbPath + ".upgrade-other"
-	other, err := database.Create(otherPath)
+	leftoverPath := dbPath + ".upgrade-123"
+	leftover, err := database.Create(leftoverPath)
 	if err != nil {
-		t.Fatalf("creating the other upgrade's database: %v", err)
+		t.Fatalf("creating leftover database: %v", err)
 	}
-	if _, err := other.Exec("INSERT INTO branches (name) VALUES ('other')"); err != nil {
-		t.Fatalf("writing the other upgrade's database: %v", err)
+	if _, err := leftover.Exec("INSERT INTO branches (name) VALUES ('leftover')"); err != nil {
+		t.Fatalf("writing leftover database: %v", err)
 	}
-	if err := other.Close(); err != nil {
-		t.Fatalf("closing the other upgrade's database: %v", err)
+	if err := leftover.Close(); err != nil {
+		t.Fatalf("closing leftover database: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.WriteFile(leftoverPath+suffix, []byte("leftover"), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	if _, _, err := runCmd(t, "upgrade"); err != nil {
 		t.Fatalf("upgrade failed: %v", err)
 	}
 
-	if !database.Exists(otherPath) {
-		t.Error("upgrade removed the database another upgrade was building")
-	}
-	if err := database.Remove(otherPath); err != nil {
-		t.Fatal(err)
-	}
+	assertNoUpgradeFiles(t, dbPath)
 
 	db, err := database.Open(dbPath)
 	if err != nil {
@@ -119,7 +170,6 @@ func TestUpgradeLeavesAnotherUpgradesFilesAlone(t *testing.T) {
 	if len(branches) != 1 || branches[0].Name != "main" {
 		t.Errorf("branches after upgrade = %+v, want only main", branches)
 	}
-	assertNoUpgradeFiles(t, dbPath)
 }
 
 // The log of the existing database is removed when the new one takes its
