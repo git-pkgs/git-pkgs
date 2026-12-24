@@ -44,6 +44,23 @@ func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]data
 		return nil, nil, fmt.Errorf("opening database: %w", err)
 	}
 
+	if existed {
+		version, err := db.SchemaVersion()
+		if err != nil {
+			_ = db.Close()
+			return nil, nil, fmt.Errorf("reading schema version: %w", err)
+		}
+		const firstSchemaWithSource = 19
+		if version < firstSchemaWithSource {
+			deps, err := r.dependenciesFromGit(sha)
+			if err != nil {
+				_ = db.Close()
+				return nil, nil, err
+			}
+			return deps, db, nil
+		}
+	}
+
 	// Determine branch name
 	if branchName == "" {
 		if existed {
@@ -92,6 +109,27 @@ func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]data
 
 	deps = FilterDependenciesByEcosystemConfig(deps, filter)
 	return deps, db, nil
+}
+
+// Pre-19 snapshots lack source data. Keep the original database for enrichment.
+func (r *Repository) dependenciesFromGit(sha string) ([]database.Dependency, error) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	if err := db.CreateSchema(); err != nil {
+		return nil, err
+	}
+	branch, err := db.GetOrCreateBranch("HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if err := r.IndexCommitSnapshot(db, branch.ID, sha); err != nil {
+		return nil, fmt.Errorf("indexing commit: %w", err)
+	}
+	return db.GetDependenciesAtCommit(sha)
 }
 
 // IndexCommitSnapshot analyzes a single commit and stores its snapshot.
