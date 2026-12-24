@@ -11,6 +11,8 @@ if [[ $1 == --child ]]; then
         source "$PKGS_COMPLETION"
     fi
     bindkey -e
+    # Insert the first match so a completion with several candidates changes the buffer.
+    setopt menu_complete
     probe-completion() {
         zle expand-or-complete
         print -r -- "$BUFFER" >> "$PKGS_RESULT"
