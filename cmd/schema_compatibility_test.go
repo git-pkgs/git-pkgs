@@ -110,6 +110,13 @@ func setTestDatabaseSchemaVersion(t *testing.T, repoDir string, version int, rem
 
 	if removeNewerSchema {
 		var statements []string
+		if version < 19 {
+			statements = append(statements,
+				"ALTER TABLE dependency_snapshots DROP COLUMN source",
+				"ALTER TABLE dependency_changes DROP COLUMN source",
+				"ALTER TABLE dependency_changes DROP COLUMN previous_source",
+			)
+		}
 		if version < 17 {
 			statements = append(statements,
 				"ALTER TABLE packages DROP COLUMN repository_parent",
@@ -275,5 +282,53 @@ func TestSBOMOmitsAncestryWithoutRepositoryParentCache(t *testing.T) {
 			t.Errorf("%s @plotly/d3 license = %q, ancestors = %+v; want BSD-3-Clause and no ancestors",
 				format, d3.LicenseDeclared, d3.Ancestors)
 		}
+	}
+}
+
+func TestCommandsWithPreSourceSnapshots(t *testing.T) {
+	for _, version := range []int{17, 18} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			dir := createTestRepo(t)
+			defer chdir(t, dir)()
+			addFileAndCommit(t, dir, "package.json", `{"name":"example","dependencies":{"express":"^4.0.0"}}`, "Add dependency")
+			if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+				t.Fatal(err)
+			}
+			setTestDatabaseSchemaVersion(t, dir, version, true)
+			db, err := database.Open(filepath.Join(dir, ".git", "pkgs.sqlite3"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			if _, err := db.Exec(`INSERT INTO packages(purl, ecosystem, name, license, enriched_at)
+				VALUES ('pkg:npm/express','npm','express','MIT',CURRENT_TIMESTAMP)`); err != nil {
+				t.Fatal(err)
+			}
+			addFileAndCommit(t, dir, "package-lock.json", `{"lockfileVersion":3,"packages":{
+				"": {"dependencies":{"express":"^4.0.0"}},
+				"node_modules/express":{"version":"4.0.3","integrity":"sha256-YWJj"}
+			}}`, "Lock dependency")
+
+			for _, tc := range []struct {
+				args []string
+				want string
+			}{
+				{[]string{"licenses", "--offline", "--commit", "HEAD~1"}, "MIT"},
+				{[]string{"sbom", "--skip-enrichment"}, "pkg:npm/express@4.0.3"},
+				{[]string{"integrity", "--format", "json"}, "sha256-YWJj"},
+			} {
+				out, _, err := runCmd(t, tc.args...)
+				if err != nil || !strings.Contains(out, tc.want) {
+					t.Errorf("%v: %v, want %q in %s", tc.args, err, tc.want, out)
+				}
+			}
+			var schema, commits int
+			if err := db.QueryRow("SELECT version, (SELECT count(*) FROM commits) FROM schema_info").Scan(&schema, &commits); err != nil {
+				t.Fatal(err)
+			}
+			if schema != version || commits != 1 {
+				t.Errorf("stored schema = %d, commits = %d, want %d and 1", schema, commits, version)
+			}
+		})
 	}
 }
