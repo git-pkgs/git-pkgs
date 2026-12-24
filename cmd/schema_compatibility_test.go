@@ -210,6 +210,7 @@ func (forkEnrichmentClient) BulkLookup(_ context.Context, purls []string) (map[s
 		if purlStr == "pkg:npm/%40plotly/d3" {
 			result[purlStr] = &enrichment.PackageInfo{
 				Ecosystem: "npm", Name: "@plotly/d3", License: "BSD-3-Clause", Source: "ecosystems",
+				Repository: "https://github.com/plotly/d3",
 				RepositoryParent: &enrichment.RepositoryParent{
 					FullName: "d3/d3", Evidence: enrichment.AncestryDeclaredFork,
 					HostName: "GitHub", HostKind: "github", HostURL: "https://github.com",
@@ -275,5 +276,16 @@ func TestSBOMOmitsAncestryWithoutRepositoryParentCache(t *testing.T) {
 			t.Errorf("%s @plotly/d3 license = %q, ancestors = %+v; want BSD-3-Clause and no ancestors",
 				format, d3.LicenseDeclared, d3.Ancestors)
 		}
+		if strings.Contains(stdout, "https://github.com/plotly/d3") {
+			t.Errorf("%s sbom output has a repository URL that schema 16 cannot cache:\n%s", format, stdout)
+		}
+	}
+
+	stdout, stderr, err := runCmd(t, "list", "--format", "json", "--enrich")
+	if err != nil {
+		t.Fatalf("list --enrich failed on schema 16: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "git pkgs upgrade") || strings.Contains(stdout, `"repository"`) {
+		t.Errorf("list --enrich stderr = %q, want an upgrade hint and no repositories in:\n%s", stderr, stdout)
 	}
 }

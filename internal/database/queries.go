@@ -2422,21 +2422,26 @@ type RepositoryParent struct {
 	HostURL  string `json:"host_url,omitempty"`
 }
 
-// CachedRepositoryParent is a cached repository parent lookup. Parent is nil
-// when the package has no declared parent.
+// CachedRepositoryParent is a cached lookup of a package's source repository
+// and its parent. RepositoryURL is empty when the package has no known
+// repository, and not valid when the lookup was cached before repository URLs
+// were stored. Parent is nil when the package has no declared parent.
 type CachedRepositoryParent struct {
-	PURL     string
-	Parent   *RepositoryParent
-	SyncedAt time.Time
+	PURL          string
+	RepositoryURL sql.NullString
+	Parent        *RepositoryParent
+	SyncedAt      time.Time
 }
 
-// PackageRepositoryParentData holds a package's repository parent for batch
-// saving. Parent is nil when the package has no declared parent.
+// PackageRepositoryParentData holds a package's source repository and its
+// parent for batch saving. RepositoryURL is empty when the package has no
+// known repository, and Parent is nil when it has no declared parent.
 type PackageRepositoryParentData struct {
-	PURL      string
-	Ecosystem string
-	Name      string
-	Parent    *RepositoryParent
+	PURL          string
+	Ecosystem     string
+	Name          string
+	RepositoryURL string
+	Parent        *RepositoryParent
 }
 
 // HasRepositoryParentCache reports whether the packages table can cache
@@ -2478,7 +2483,7 @@ func (db *DB) GetCachedRepositoryParents(purls []string, staleDuration time.Dura
 			args[j+1] = purl
 		}
 
-		query := `SELECT purl, repository_parent, repository_parent_synced_at
+		query := `SELECT purl, repository_url, repository_parent, repository_parent_synced_at
 			FROM packages
 			WHERE repository_parent_synced_at >= ? AND purl IN (` + strings.Join(placeholders, ",") + `)`
 
@@ -2491,7 +2496,7 @@ func (db *DB) GetCachedRepositoryParents(purls []string, staleDuration time.Dura
 			var cached CachedRepositoryParent
 			var parent sql.NullString
 			var syncedAt string
-			if err := rows.Scan(&cached.PURL, &parent, &syncedAt); err != nil {
+			if err := rows.Scan(&cached.PURL, &cached.RepositoryURL, &parent, &syncedAt); err != nil {
 				_ = rows.Close()
 				return nil, err
 			}
@@ -2528,9 +2533,10 @@ func (db *DB) SavePackageRepositoryParentBatch(packages []PackageRepositoryParen
 
 	now := time.Now().Format(time.RFC3339)
 	stmt, err := tx.Prepare(`
-		INSERT INTO packages (purl, ecosystem, name, repository_parent, repository_parent_synced_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO packages (purl, ecosystem, name, repository_url, repository_parent, repository_parent_synced_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(purl) DO UPDATE SET
+			repository_url = excluded.repository_url,
 			repository_parent = excluded.repository_parent,
 			repository_parent_synced_at = excluded.repository_parent_synced_at,
 			updated_at = excluded.updated_at`)
@@ -2550,7 +2556,7 @@ func (db *DB) SavePackageRepositoryParentBatch(packages []PackageRepositoryParen
 			}
 			parent = sql.NullString{String: string(raw), Valid: true}
 		}
-		_, err = stmt.Exec(p.PURL, p.Ecosystem, p.Name, parent, now, now, now)
+		_, err = stmt.Exec(p.PURL, p.Ecosystem, p.Name, p.RepositoryURL, parent, now, now, now)
 		if err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()

@@ -26,6 +26,7 @@ Defaults to HEAD if no commit is specified.`,
 	listCmd.Flags().StringP("manifest", "m", "", "Filter by manifest path")
 	listCmd.Flags().StringP("type", "t", "", "Filter by dependency type (runtime, development, etc.)")
 	listCmd.Flags().StringP("format", "f", "text", "Output format: text, json")
+	listCmd.Flags().Bool("enrich", false, "Add source repository URLs from ecosyste.ms (requires --format=json)")
 	addPURLFormatFlag(listCmd)
 	parent.AddCommand(listCmd)
 }
@@ -47,6 +48,10 @@ func runList(cmd *cobra.Command, args []string) error {
 	if minimalPURLs && format != formatJSON {
 		return fmt.Errorf("--purl=minimal requires --format=json")
 	}
+	enrich, _ := cmd.Flags().GetBool("enrich")
+	if enrich && format != formatJSON {
+		return fmt.Errorf("--enrich requires --format=json")
+	}
 
 	repo, err := git.OpenRepository(".")
 	if err != nil {
@@ -67,16 +72,62 @@ func runList(cmd *cobra.Command, args []string) error {
 	// Output
 	switch format {
 	case formatJSON:
+		var repositories []string
+		if enrich {
+			// Look up the full PURLs, before they are shortened below.
+			var cacheable bool
+			repositories, cacheable, err = dependencyRepositories(db, deps)
+			if err != nil {
+				return fmt.Errorf("looking up source repositories: %w", err)
+			}
+			if !cacheable {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
+					"Warning: database schema predates the source repository cache; run 'git pkgs upgrade' to include source repositories")
+			}
+		}
 		if minimalPURLs {
 			for i := range deps {
 				deps[i].PURL = minimalPURL(deps[i].PURL)
 			}
+		}
+		if enrich {
+			enriched := make([]enrichedDependency, len(deps))
+			for i, dep := range deps {
+				enriched[i] = enrichedDependency{Dependency: dep, Repository: repositories[i]}
+			}
+			return outputListJSON(cmd, enriched)
 		}
 		return outputListJSON(cmd, deps)
 	default:
 		outputListText(cmd, deps)
 		return nil
 	}
+}
+
+// enrichedDependency is a dependency with the metadata that --enrich adds.
+type enrichedDependency struct {
+	database.Dependency
+	Repository string `json:"repository,omitempty"`
+}
+
+// dependencyRepositories returns the source repository URL of each dependency,
+// in the same order. The URL is empty when the package has no known repository.
+// When the database schema cannot cache repositories, it returns no URLs and
+// reports false.
+func dependencyRepositories(db *database.DB, deps []database.Dependency) ([]string, bool, error) {
+	purls, purlToDep := packagePURLsForDependencies(deps)
+	repositories := make([]string, len(deps))
+	if len(purls) == 0 {
+		return repositories, true, nil
+	}
+	packages, cacheable, err := getSBOMPackageData(db, purls, purlToDep)
+	if err != nil {
+		return nil, false, err
+	}
+	for i, dep := range deps {
+		repositories[i] = packages[licensePackagePURLForDependency(dep)].repository
+	}
+	return repositories, cacheable, nil
 }
 
 func filterDependencies(deps []database.Dependency, ecosystem, manifest, depType string) []database.Dependency {
@@ -100,9 +151,9 @@ func filterDependencies(deps []database.Dependency, ecosystem, manifest, depType
 	return filtered
 }
 
-func outputListJSON(cmd *cobra.Command, deps []database.Dependency) error {
+func outputListJSON[T any](cmd *cobra.Command, deps []T) error {
 	if deps == nil {
-		deps = []database.Dependency{}
+		deps = []T{}
 	}
 	enc := json.NewEncoder(cmd.OutOrStdout())
 	enc.SetIndent("", "  ")
