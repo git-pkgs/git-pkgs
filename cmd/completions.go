@@ -98,7 +98,9 @@ _git_pkgs() {
     local -a words=("${words[@]:$__git_cmd_idx}")
     local CURRENT=$((cword - __git_cmd_idx + 1))
     # Git's completion drops the empty word under the cursor.
-    while (( ${#words} < CURRENT )); do words+=(""); done
+    if [[ -z $PREFIX$SUFFIX ]] && { (( CURRENT > ${#words} )) || [[ -n ${words[CURRENT]} ]] }; then
+        words=("${(@)words[1,CURRENT-1]}" "" "${(@)words[CURRENT,-1]}")
+    fi
     _git-pkgs "$@"
     _ret=0
 }

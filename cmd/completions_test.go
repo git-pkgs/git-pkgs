@@ -46,6 +46,7 @@ func TestZshCompletion(t *testing.T) {
 		{"git pkgs branch ", "git pkgs branch add"},
 		{"git -C /tmp pkgs branch ", "git -C /tmp pkgs branch add"},
 		{"git-pkgs branch ", "git-pkgs branch add"},
+		{"git pkgs branch  --help" + strings.Repeat("\x02", len(" --help")), "git pkgs branch add --help"},
 	}
 	var inputs []string
 	for _, tt := range tests {
