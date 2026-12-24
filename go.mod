@@ -22,7 +22,7 @@ require (
 	github.com/git-pkgs/vers v0.8.0
 	github.com/git-pkgs/vulns v0.4.0
 	github.com/go-git/go-billy/v5 v5.9.2
-	github.com/go-git/go-git/v5 v5.19.4
+	github.com/go-git/go-git/v5 v5.19.5
 	github.com/mattn/go-isatty v0.0.24
 	github.com/opencontainers/go-digest v1.0.0
 	github.com/spf13/cobra v1.10.2
