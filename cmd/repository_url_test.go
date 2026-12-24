@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/git-pkgs/enrichment"
 	"github.com/git-pkgs/git-pkgs/internal/database"
 	"github.com/git-pkgs/sbom"
 )
@@ -65,6 +68,33 @@ func TestSBOMFetchesRepositoryURLsMissingFromCache(t *testing.T) {
 
 	document, output := runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
 	assertSBOMRepositoryURLs(t, document, output)
+}
+
+type failingLookupClient struct {
+	ancestryEnrichmentClient
+}
+
+func (*failingLookupClient) BulkLookup(context.Context, []string) (map[string]*enrichment.PackageInfo, error) {
+	return nil, errors.New("lookup failed")
+}
+
+func TestSBOMKeepsCachedRepositoryURLsWhenLookupFails(t *testing.T) {
+	setupAncestrySBOMRepo(t)
+	runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
+
+	// left-pad is never cached, so this run looks it up again.
+	stdout, stderr, err := runAncestrySBOMCommand(t, &failingLookupClient{}, "sbom")
+	if err != nil {
+		t.Fatalf("git pkgs sbom: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "lookup failed") {
+		t.Errorf("stderr = %q, want the lookup error", stderr)
+	}
+	document, err := sbom.Parse([]byte(stdout))
+	if err != nil {
+		t.Fatalf("parse SBOM: %v\n%s", err, stdout)
+	}
+	assertSBOMRepositoryURLs(t, document, stdout)
 }
 
 func TestSBOMOmitsRepositoryURLs(t *testing.T) {
