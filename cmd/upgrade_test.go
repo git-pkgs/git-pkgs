@@ -3,6 +3,7 @@ package cmd_test
 import (
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
@@ -63,7 +64,9 @@ func TestUpgradeKeepsDatabaseWhenIndexingFails(t *testing.T) {
 	assertNoUpgradeFiles(t, dbPath)
 }
 
-func TestUpgradeReplacesFilesLeftByInterruptedUpgrade(t *testing.T) {
+// Each upgrade builds in a file of its own, so it neither reads nor removes
+// what another upgrade of the same repository is writing.
+func TestUpgradeLeavesAnotherUpgradesFilesAlone(t *testing.T) {
 	repoDir := createTestRepo(t)
 	addFileAndCommit(t, repoDir, "package.json", `{
   "name": "example",
@@ -78,21 +81,30 @@ func TestUpgradeReplacesFilesLeftByInterruptedUpgrade(t *testing.T) {
 	}
 	setTestDatabaseSchemaVersion(t, repoDir, database.SchemaVersion-1, true)
 
-	// An upgrade that was killed part way leaves a half-built database behind.
+	// The half-built database of an upgrade that is still running, or that
+	// was killed part way.
 	dbPath := filepath.Join(repoDir, ".git", "pkgs.sqlite3")
-	leftover, err := database.Create(dbPath + ".upgrade")
+	otherPath := dbPath + ".upgrade-other"
+	other, err := database.Create(otherPath)
 	if err != nil {
-		t.Fatalf("creating leftover database: %v", err)
+		t.Fatalf("creating the other upgrade's database: %v", err)
 	}
-	if _, err := leftover.Exec("INSERT INTO branches (name) VALUES ('stale')"); err != nil {
-		t.Fatalf("writing leftover database: %v", err)
+	if _, err := other.Exec("INSERT INTO branches (name) VALUES ('other')"); err != nil {
+		t.Fatalf("writing the other upgrade's database: %v", err)
 	}
-	if err := leftover.Close(); err != nil {
-		t.Fatalf("closing leftover database: %v", err)
+	if err := other.Close(); err != nil {
+		t.Fatalf("closing the other upgrade's database: %v", err)
 	}
 
 	if _, _, err := runCmd(t, "upgrade"); err != nil {
 		t.Fatalf("upgrade failed: %v", err)
+	}
+
+	if !database.Exists(otherPath) {
+		t.Error("upgrade removed the database another upgrade was building")
+	}
+	if err := database.Remove(otherPath); err != nil {
+		t.Fatal(err)
 	}
 
 	db, err := database.Open(dbPath)
@@ -106,6 +118,65 @@ func TestUpgradeReplacesFilesLeftByInterruptedUpgrade(t *testing.T) {
 	}
 	if len(branches) != 1 || branches[0].Name != "main" {
 		t.Errorf("branches after upgrade = %+v, want only main", branches)
+	}
+	assertNoUpgradeFiles(t, dbPath)
+}
+
+// The log of the existing database is removed when the new one takes its
+// place, so the upgrade stops while another process still needs that log.
+func TestUpgradeStopsWhileTheDatabaseIsInUse(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "package.json", `{
+  "name": "example",
+  "dependencies": {"express": "4.18.2"}
+}`, "Add express")
+
+	cleanup := chdir(t, repoDir)
+	defer cleanup()
+
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+
+	// A reader that started before the schema version was written.
+	dbPath := filepath.Join(repoDir, ".git", "pkgs.sqlite3")
+	reader, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening reader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatalf("starting read: %v", err)
+	}
+	var branches int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM branches").Scan(&branches); err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	const olderVersion = database.SchemaVersion - 1
+	setTestDatabaseSchemaVersion(t, repoDir, olderVersion, true)
+
+	_, _, err = runCmd(t, "upgrade")
+	if err == nil || !strings.Contains(err.Error(), "database is in use") {
+		t.Fatalf("upgrade error = %v, want it to say the database is in use", err)
+	}
+	assertNoUpgradeFiles(t, dbPath)
+
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("ending read: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("closing reader: %v", err)
+	}
+	if version, _, _ := upgradeTestState(t, dbPath); version != olderVersion {
+		t.Errorf("schema version after the stopped upgrade = %d, want %d", version, olderVersion)
+	}
+
+	if _, _, err := runCmd(t, "upgrade"); err != nil {
+		t.Fatalf("upgrade after the reader finished failed: %v", err)
+	}
+	if version, _, _ := upgradeTestState(t, dbPath); version != database.SchemaVersion {
+		t.Errorf("schema version after upgrade = %d, want %d", version, database.SchemaVersion)
 	}
 	assertNoUpgradeFiles(t, dbPath)
 }

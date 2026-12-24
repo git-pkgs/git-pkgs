@@ -59,8 +59,8 @@ func Remove(path string) error {
 }
 
 // Replace moves the database at replacement to path, taking the place of any
-// database already there. Both must be closed, and replacement must have been
-// checkpointed so that the file holds all of its data.
+// database already there. Both must be closed and checkpointed, so that each
+// file holds all of its data.
 func Replace(path, replacement string) error {
 	// A log left by the old database must not be read as part of the new one.
 	if err := removeWALFiles(path); err != nil {
@@ -69,7 +69,10 @@ func Replace(path, replacement string) error {
 	if err := os.Rename(replacement, path); err != nil {
 		return fmt.Errorf("replacing database: %w", err)
 	}
-	return removeWALFiles(replacement)
+	// The new database is in place, so the replace has succeeded. A log file
+	// still beside the old name holds nothing and is left to Remove.
+	_ = removeWALFiles(replacement)
+	return nil
 }
 
 func removeWALFiles(path string) error {
@@ -136,6 +139,7 @@ func Open(path string) (*DB, error) {
 
 // Checkpoint moves everything in the write-ahead log into the database file,
 // so the file can be moved or copied by itself once the database is closed.
+// It fails while another connection still needs the log.
 func (db *DB) Checkpoint() error {
 	var busy, logFrames, checkpointed int
 	err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)

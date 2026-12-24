@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
@@ -78,20 +80,33 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 	sort.Slice(branches, func(i, j int) bool { return branches[i].ID < branches[j].ID })
 
+	// Replacing the database removes its write-ahead log, so everything in
+	// the log has to be in the database file first. If another process has
+	// the database open, stop here with the database untouched.
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
+		return err
+	}
 	if err := db.Close(); err != nil {
 		return fmt.Errorf("closing database: %w", err)
 	}
 
 	// Rebuild beside the existing database and put the result in its place
 	// only when indexing has succeeded, so a failed or interrupted upgrade
-	// leaves the original schema and data usable.
-	upgradePath := dbPath + ".upgrade"
-	result, err := buildUpgradedDatabase(cmd, repo, upgradePath, branches, quiet)
-	if err == nil {
-		err = database.Replace(dbPath, upgradePath)
-	}
+	// leaves the original schema and data usable. The file name belongs to
+	// this run alone: two upgrades started at the same time each build and
+	// remove their own files.
+	upgradePath, err := newUpgradePath(dbPath)
 	if err != nil {
-		_ = database.Remove(upgradePath)
+		return err
+	}
+	defer func() { _ = database.Remove(upgradePath) }()
+
+	result, err := buildUpgradedDatabase(cmd, repo, upgradePath, branches, quiet)
+	if err != nil {
+		return err
+	}
+	if err := database.Replace(dbPath, upgradePath); err != nil {
 		return err
 	}
 
@@ -103,15 +118,23 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// newUpgradePath reserves a file name beside the database at dbPath that no
+// other upgrade is using.
+func newUpgradePath(dbPath string) (string, error) {
+	file, err := os.CreateTemp(filepath.Dir(dbPath), filepath.Base(dbPath)+".upgrade-*")
+	if err != nil {
+		return "", fmt.Errorf("creating upgrade database: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("creating upgrade database: %w", err)
+	}
+	return file.Name(), nil
+}
+
 // buildUpgradedDatabase creates a database with the current schema at path
 // and indexes branches into it. The database is closed when it returns, with
 // all of its data in the one file.
 func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path string, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
-	// An upgrade that was interrupted may have left its files behind.
-	if err := database.Remove(path); err != nil {
-		return nil, err
-	}
-
 	db, err := database.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("creating database: %w", err)

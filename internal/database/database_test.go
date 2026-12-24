@@ -148,7 +148,7 @@ func TestCreate(t *testing.T) {
 func TestReplace(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "pkgs.sqlite3")
-	replacementPath := dbPath + ".upgrade"
+	replacementPath := dbPath + ".upgrade-1"
 
 	old, err := database.Create(dbPath)
 	if err != nil {
@@ -202,6 +202,85 @@ func TestReplace(t *testing.T) {
 	}
 	if len(branches) != 1 || branches[0].Name != "new" {
 		t.Errorf("branches = %+v, want only new", branches)
+	}
+}
+
+// Once the replacement is in place the replace has succeeded, whatever is
+// left beside the name it came from.
+func TestReplaceSucceedsOnceTheDatabaseIsInPlace(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgs.sqlite3")
+	replacementPath := dbPath + ".upgrade-1"
+
+	replacement, err := database.Create(replacementPath)
+	if err != nil {
+		t.Fatalf("creating replacement: %v", err)
+	}
+	if err := replacement.Checkpoint(); err != nil {
+		t.Fatalf("checkpointing replacement: %v", err)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatalf("closing replacement: %v", err)
+	}
+	// A directory in the place of a log file cannot be removed as a file.
+	if err := os.MkdirAll(filepath.Join(replacementPath+"-shm", "kept"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := database.Replace(dbPath, replacementPath); err != nil {
+		t.Fatalf("replace reported an error with the database in place: %v", err)
+	}
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening replaced database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.CheckSchemaVersion(); err != nil {
+		t.Errorf("replaced database: %v", err)
+	}
+}
+
+func TestCheckpointFailsWhileAnotherConnectionNeedsTheLog(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pkgs.sqlite3")
+	db, err := database.Create(dbPath)
+	if err != nil {
+		t.Fatalf("creating database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.OptimizeForBulkWrites(); err != nil {
+		t.Fatalf("switching to the write-ahead log: %v", err)
+	}
+	if _, err := db.GetOrCreateBranch("main"); err != nil {
+		t.Fatalf("writing database: %v", err)
+	}
+
+	// A reader that started before the next write still needs the log.
+	reader, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening reader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatalf("starting read: %v", err)
+	}
+	var branches int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM branches").Scan(&branches); err != nil {
+		t.Fatalf("reading: %v", err)
+	}
+	if _, err := db.GetOrCreateBranch("feature"); err != nil {
+		t.Fatalf("writing database: %v", err)
+	}
+
+	if err := db.Checkpoint(); err == nil {
+		t.Error("checkpoint succeeded while a reader still needed the log")
+	}
+
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("ending read: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Errorf("checkpoint after the reader finished: %v", err)
 	}
 }
 
