@@ -140,6 +140,10 @@ func (idx *Indexer) Run() (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
+	shallow, err := idx.repo.ShallowCommits()
+	if err != nil {
+		return nil, fmt.Errorf("reading shallow commits: %w", err)
+	}
 
 	if !idx.opts.Quiet {
 		idx.progress = progress.New(idx.opts.Output)
@@ -181,6 +185,11 @@ func (idx *Indexer) Run() (*Result, error) {
 			commit, err := idx.repo.CommitObject(hash)
 			if err != nil {
 				continue
+			}
+
+			if shallow[hash] {
+				// The parents may not be available, so index the whole tree.
+				commit.ParentHashes = nil
 			}
 
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)

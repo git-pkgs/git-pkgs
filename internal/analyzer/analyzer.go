@@ -333,6 +333,14 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		result.addManifestLicense(path, deps, false)
 
+		// A shallow boundary adds its whole tree, so an earlier commit may
+		// already have recorded this manifest.
+		for key := range result.Snapshot {
+			if key.ManifestPath == path {
+				delete(result.Snapshot, key)
+			}
+		}
+
 		// Merge integrity hashes from supplement files in same directory
 		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
 
