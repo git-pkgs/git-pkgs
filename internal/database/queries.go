@@ -459,25 +459,45 @@ func (db *DB) GetDependenciesAtRef(ref string, branchID int64) ([]Dependency, er
 	return db.getDependenciesForCommitID(snapshotCommitID)
 }
 
-func (db *DB) GetLatestDependencies(branchID int64) ([]Dependency, error) {
-	// Get the most recent snapshot for this branch
-	var commitID int64
+// LatestSnapshotSHA returns the commit of the most recent snapshot on the
+// branch, or an empty string if the branch has none.
+func (db *DB) LatestSnapshotSHA(branchID int64) (string, error) {
+	var sha string
 	err := db.QueryRow(`
-		SELECT ds.commit_id
+		SELECT c.sha
 		FROM dependency_snapshots ds
 		JOIN branch_commits bc ON bc.commit_id = ds.commit_id
+		JOIN commits c ON c.id = ds.commit_id
 		WHERE bc.branch_id = ?
 		ORDER BY bc.position DESC
 		LIMIT 1
-	`, branchID).Scan(&commitID)
+	`, branchID).Scan(&sha)
 	if err == sql.ErrNoRows {
-		return nil, nil
+		return "", nil
 	}
-	if err != nil {
+	return sha, err
+}
+
+// BranchHasCommit reports whether the commit is indexed on the branch.
+func (db *DB) BranchHasCommit(branchID int64, sha string) (bool, error) {
+	var exists bool
+	err := db.QueryRow(`
+		SELECT EXISTS (
+			SELECT 1
+			FROM branch_commits bc
+			JOIN commits c ON c.id = bc.commit_id
+			WHERE bc.branch_id = ? AND c.sha = ?
+		)
+	`, branchID, sha).Scan(&exists)
+	return exists, err
+}
+
+func (db *DB) GetLatestDependencies(branchID int64) ([]Dependency, error) {
+	sha, err := db.LatestSnapshotSHA(branchID)
+	if err != nil || sha == "" {
 		return nil, err
 	}
-
-	return db.getDependenciesForCommitID(commitID)
+	return db.GetDependenciesAtCommit(sha)
 }
 
 func (db *DB) getDependenciesForCommitID(commitID int64) ([]Dependency, error) {

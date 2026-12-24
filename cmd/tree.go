@@ -51,16 +51,15 @@ func runTree(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	var deps []database.Dependency
-	if commitRef == "" {
-		deps, err = db.GetLatestDependencies(branchInfo.ID)
-	} else {
-		hash, resolveErr := repo.ResolveRevision(commitRef)
-		if resolveErr != nil {
-			return fmt.Errorf("resolving %q: %w", commitRef, resolveErr)
+	var sha string
+	if commitRef != "" {
+		hash, err := repo.ResolveRevision(commitRef)
+		if err != nil {
+			return fmt.Errorf("resolving %q: %w", commitRef, err)
 		}
-		deps, err = db.GetDependenciesAtRef(hash.String(), branchInfo.ID)
+		sha = hash.String()
 	}
+	deps, err := repo.GetBranchDependencies(db, branchInfo, sha)
 	if err != nil {
 		return fmt.Errorf("getting dependencies: %w", err)
 	}
