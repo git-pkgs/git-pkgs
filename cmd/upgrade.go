@@ -16,7 +16,9 @@ func addUpgradeCmd(parent *cobra.Command) {
 		Short: "Upgrade database to latest schema version",
 		Long: `Upgrade the git-pkgs database to the latest schema version.
 This rebuilds the database from scratch if the schema has changed.
-Every tracked branch is reindexed, and the default branch stays the default.`,
+Every tracked branch is reindexed, and the default branch stays the default.
+The existing database is replaced only once the rebuild has finished,
+so an upgrade that fails leaves it as it was.`,
 		RunE: runUpgrade,
 	}
 
@@ -80,13 +82,59 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("closing database: %w", err)
 	}
 
-	// Recreate the database
-	db, err = database.Create(dbPath)
-	if err != nil {
-		return fmt.Errorf("creating database: %w", err)
+	// Rebuild beside the existing database and put the result in its place
+	// only when indexing has succeeded, so a failed or interrupted upgrade
+	// leaves the original schema and data usable.
+	upgradePath := dbPath + ".upgrade"
+	result, err := buildUpgradedDatabase(cmd, repo, upgradePath, branches, quiet)
+	if err == nil {
+		err = database.Replace(dbPath, upgradePath)
 	}
-	defer func() { _ = db.Close() }()
+	if err != nil {
+		_ = database.Remove(upgradePath)
+		return err
+	}
 
+	if !quiet {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "\nUpgrade complete! Analyzed %d commits, found %d with dependency changes (%d total changes)\n",
+			result.CommitsAnalyzed, result.CommitsWithChanges, result.TotalChanges)
+	}
+
+	return nil
+}
+
+// buildUpgradedDatabase creates a database with the current schema at path
+// and indexes branches into it. The database is closed when it returns, with
+// all of its data in the one file.
+func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path string, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
+	// An upgrade that was interrupted may have left its files behind.
+	if err := database.Remove(path); err != nil {
+		return nil, err
+	}
+
+	db, err := database.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("creating database: %w", err)
+	}
+
+	result, err := reindexBranches(cmd, repo, db, branches, quiet)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := db.Close(); err != nil {
+		return nil, fmt.Errorf("closing database: %w", err)
+	}
+	return result, nil
+}
+
+// reindexBranches indexes branches into db in order and returns the result of the first, the default branch.
+func reindexBranches(cmd *cobra.Command, repo *git.Repository, db *database.DB, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
 	var result *indexer.Result
 	for i, branch := range branches {
 		// A branch deleted from the repository since it was tracked has
@@ -107,9 +155,9 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		branchResult, err := idx.Run()
 		if err != nil {
 			if i == 0 {
-				return fmt.Errorf("indexing: %w", err)
+				return nil, fmt.Errorf("indexing: %w", err)
 			}
-			return fmt.Errorf("indexing branch %q: %w", branch.Name, err)
+			return nil, fmt.Errorf("indexing branch %q: %w", branch.Name, err)
 		}
 		if i == 0 {
 			result = branchResult
@@ -118,11 +166,5 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 				branch.Name, branchResult.CommitsAnalyzed, branchResult.CommitsWithChanges)
 		}
 	}
-
-	if !quiet {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "\nUpgrade complete! Analyzed %d commits, found %d with dependency changes (%d total changes)\n",
-			result.CommitsAnalyzed, result.CommitsWithChanges, result.TotalChanges)
-	}
-
-	return nil
+	return result, nil
 }

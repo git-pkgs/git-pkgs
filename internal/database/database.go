@@ -2,6 +2,7 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,6 +44,48 @@ func Create(path string) (*DB, error) {
 	}
 
 	return db, nil
+}
+
+// walSuffixes are the files SQLite keeps beside a database in WAL mode.
+var walSuffixes = []string{"-wal", "-shm"}
+
+// Remove deletes the database at path and its write-ahead log files. It is
+// not an error for any of them to be missing.
+func Remove(path string) error {
+	if err := removeFile(path); err != nil {
+		return err
+	}
+	return removeWALFiles(path)
+}
+
+// Replace moves the database at replacement to path, taking the place of any
+// database already there. Both must be closed, and replacement must have been
+// checkpointed so that the file holds all of its data.
+func Replace(path, replacement string) error {
+	// A log left by the old database must not be read as part of the new one.
+	if err := removeWALFiles(path); err != nil {
+		return err
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		return fmt.Errorf("replacing database: %w", err)
+	}
+	return removeWALFiles(replacement)
+}
+
+func removeWALFiles(path string) error {
+	for _, suffix := range walSuffixes {
+		if err := removeFile(path + suffix); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func removeFile(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing %s: %w", filepath.Base(path), err)
+	}
+	return nil
 }
 
 // OpenOrCreate opens an existing database or creates a new one if it doesn't exist.
@@ -89,6 +132,20 @@ func Open(path string) (*DB, error) {
 	}
 
 	return db, nil
+}
+
+// Checkpoint moves everything in the write-ahead log into the database file,
+// so the file can be moved or copied by itself once the database is closed.
+func (db *DB) Checkpoint() error {
+	var busy, logFrames, checkpointed int
+	err := db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)
+	if err != nil {
+		return fmt.Errorf("checkpointing database: %w", err)
+	}
+	if busy != 0 {
+		return errors.New("checkpointing database: database is in use")
+	}
+	return nil
 }
 
 func (db *DB) OptimizeForBulkWrites() error {

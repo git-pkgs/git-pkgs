@@ -145,6 +145,91 @@ func TestCreate(t *testing.T) {
 	})
 }
 
+func TestReplace(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgs.sqlite3")
+	replacementPath := dbPath + ".upgrade"
+
+	old, err := database.Create(dbPath)
+	if err != nil {
+		t.Fatalf("creating database: %v", err)
+	}
+	if _, err := old.GetOrCreateBranch("old"); err != nil {
+		t.Fatalf("writing database: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatalf("closing database: %v", err)
+	}
+	// A write-ahead log the old database left behind, as after a crash.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.WriteFile(dbPath+suffix, []byte("stale"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	replacement, err := database.Create(replacementPath)
+	if err != nil {
+		t.Fatalf("creating replacement: %v", err)
+	}
+	if _, err := replacement.GetOrCreateBranch("new"); err != nil {
+		t.Fatalf("writing replacement: %v", err)
+	}
+	if err := replacement.Checkpoint(); err != nil {
+		t.Fatalf("checkpointing replacement: %v", err)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatalf("closing replacement: %v", err)
+	}
+
+	if err := database.Replace(dbPath, replacementPath); err != nil {
+		t.Fatalf("replacing database: %v", err)
+	}
+
+	for _, path := range []string{dbPath + "-wal", dbPath + "-shm", replacementPath, replacementPath + "-wal", replacementPath + "-shm"} {
+		if database.Exists(path) {
+			t.Errorf("%s still exists", filepath.Base(path))
+		}
+	}
+
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening replaced database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	branches, err := db.GetBranches()
+	if err != nil {
+		t.Fatalf("listing branches: %v", err)
+	}
+	if len(branches) != 1 || branches[0].Name != "new" {
+		t.Errorf("branches = %+v, want only new", branches)
+	}
+}
+
+func TestRemove(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pkgs.sqlite3")
+
+	if err := database.Remove(dbPath); err != nil {
+		t.Fatalf("removing a database that does not exist: %v", err)
+	}
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.WriteFile(dbPath+suffix, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := database.Remove(dbPath); err != nil {
+		t.Fatalf("removing database: %v", err)
+	}
+	left, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("%d files left after Remove", len(left))
+	}
+}
+
 func TestCheckSchemaVersion(t *testing.T) {
 	if err := database.CheckSchemaVersion(database.SchemaVersion); err != nil {
 		t.Fatalf("current schema rejected: %v", err)

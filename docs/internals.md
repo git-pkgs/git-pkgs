@@ -113,6 +113,8 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from scratch. The rebuild reindexes every branch that was tracked, default branch first so it stays the default. Another tracked branch that has since been deleted from the repository is dropped with a warning. The default branch has to exist for the upgrade to run.
 
+The rebuild is written to a separate file, `.git/pkgs.sqlite3.upgrade`, which replaces the database once indexing has finished. If the upgrade fails or is interrupted, the existing database is left as it was and the upgrade can be run again.
+
 ## Point-in-Time Reconstruction
 
 Several commands need the full dependency set at a specific commit. The algorithm:
