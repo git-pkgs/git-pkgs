@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -196,12 +197,17 @@ func (db *DB) GetBranches() ([]BranchInfo, error) {
 
 // RemoveTrackedBranch allows removal even when a missing ref prevents rebuilding.
 func RemoveTrackedBranch(path, name string) (bool, error) {
-	db, result, err := openAndUpgrade(path)
+	db, err := open(path)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = db.Close() }()
-	return result.RequiresRebuild(), db.RemoveBranch(name)
+	_, err = db.upgrade(nil)
+	var pending *RebuildRequiredError
+	if err != nil && !errors.As(err, &pending) {
+		return false, err
+	}
+	return pending != nil, db.RemoveBranch(name)
 }
 
 func (db *DB) RemoveBranch(name string) error {

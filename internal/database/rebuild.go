@@ -26,78 +26,36 @@ func (e *RebuildRequiredError) Error() string {
 	)
 }
 
-// OpenWithRebuild updates derived history in one transaction after schema migration.
+// OpenWithRebuild publishes schema and index changes in the same transaction.
 func OpenWithRebuild(path string, rebuild RebuildFunc) (*DB, UpgradeResult, error) {
-	db, result, err := openAndUpgrade(path)
-	if err != nil || !result.RequiresRebuild() {
-		return db, result, err
+	db, err := open(path)
+	if err != nil {
+		return nil, UpgradeResult{}, err
 	}
-	if rebuild == nil {
-		_ = db.Close()
-		return nil, result, &RebuildRequiredError{CurrentVersion: result.ToIndexVersion, TargetVersion: IndexVersion}
-	}
-	rebuilt, err := db.rebuildIndex(rebuild)
+	result, err := db.upgrade(rebuild)
 	if err != nil {
 		_ = db.Close()
 		return nil, result, err
 	}
-	result.Rebuilt = rebuilt
-	result.ToIndexVersion = IndexVersion
 	return db, result, nil
 }
 
-func (db *DB) rebuildIndex(rebuild RebuildFunc) (bool, error) {
-	ctx := context.Background()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", migrationBusyTimeoutMS)); err != nil {
-		return false, err
-	}
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return false, fmt.Errorf("locking database for rebuild: %w", err)
-	}
-	var dir string
-	defer func() {
-		if dir != "" {
-			_ = os.RemoveAll(dir)
-		}
-	}()
-	defer func() {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
-		_, _ = conn.ExecContext(ctx, "DETACH DATABASE rebuilt")
-	}()
-
-	// Another process may have finished the rebuild while we waited.
-	version, err := indexVersion(ctx, conn)
-	if err != nil || version == IndexVersion {
-		return false, err
-	}
-	if version > IndexVersion && version != rebuildRequiredIndexVersion {
-		return false, fmt.Errorf("unsupported index version %d", version)
-	}
-	dir, err = os.MkdirTemp(filepath.Dir(db.path), ".git-pkgs-rebuild-*")
-	if err != nil {
-		return false, err
-	}
-	path := filepath.Join(dir, "index.sqlite3")
+func (db *DB) rebuildIndex(ctx context.Context, conn *sql.Conn, rebuild RebuildFunc, path string) error {
 	replacement, err := Create(path)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if err := rebuild(db, replacement); err != nil {
 		_ = replacement.Close()
-		return false, err
+		return err
 	}
 	if err := replacement.Close(); err != nil {
-		return false, err
+		return err
 	}
 	if err := installIndex(ctx, conn, path); err != nil {
-		return false, fmt.Errorf("installing rebuilt index: %w", err)
+		return fmt.Errorf("installing rebuilt index: %w", err)
 	}
-	return true, nil
+	return nil
 }
 
 func installIndex(ctx context.Context, conn *sql.Conn, path string) error {
@@ -123,6 +81,55 @@ func installIndex(ctx context.Context, conn *sql.Conn, path string) error {
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA main.user_version = %d", IndexVersion)); err != nil {
 		return err
 	}
-	_, err := conn.ExecContext(ctx, "COMMIT")
-	return err
+	return nil
+}
+
+// OpenSnapshotCache keeps enrichment data available when the checkout lacks history.
+func OpenSnapshotCache(path string) (*DB, error) {
+	source, err := open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = source.Close() }()
+	dir, err := os.MkdirTemp("", "git-pkgs-snapshot-*")
+	if err != nil {
+		return nil, err
+	}
+	copyPath := filepath.Join(dir, "snapshot.sqlite3")
+	if _, err := source.Exec("VACUUM INTO ?", copyPath); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("copying snapshot cache: %w", err)
+	}
+	db, _, err := OpenWithRebuild(copyPath, func(_, _ *DB) error { return nil })
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	db.tempDir = dir
+	return db, nil
+}
+
+// MissingHistory compares branch membership, since equal commit counts can hide a truncated branch.
+func (db *DB) MissingHistory(previous *DB) (bool, error) {
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "ATTACH DATABASE ? AS previous", previous.path); err != nil {
+		return false, err
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, "DETACH DATABASE previous") }()
+	var missing bool
+	err = conn.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT bc.branch_id, c.sha FROM previous.branch_commits bc
+		JOIN previous.commits c ON c.id = bc.commit_id
+		JOIN previous.branches b ON b.id = bc.branch_id
+		WHERE COALESCE(b.last_analyzed_sha, '') != ''
+		EXCEPT
+		SELECT bc.branch_id, c.sha FROM main.branch_commits bc
+		JOIN main.commits c ON c.id = bc.commit_id
+	)`).Scan(&missing)
+	return missing, err
 }

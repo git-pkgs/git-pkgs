@@ -502,3 +502,131 @@ func TestConcurrentUpgradeProcesses(t *testing.T) {
 		t.Fatalf("got %d rebuild notices, want one", notices)
 	}
 }
+
+func TestUpgradeRollsBackMissingManifest(t *testing.T) {
+	for _, change := range []string{"added", "modified"} {
+		t.Run(change, func(t *testing.T) {
+			dir := createTestRepo(t)
+			if change == "modified" {
+				addFileAndCommit(t, dir, "package.json", `{"dependencies":{"express":"4.0.2"}}`, "Add dependency")
+			}
+			addFileAndCommit(t, dir, "package.json", `{"dependencies":{"express":"4.0.3"}}`, "Use express 4.0.3")
+			defer chdir(t, dir)()
+			if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, ".git", "pkgs.sqlite3")
+			setTestDatabaseSchemaVersion(t, path, 17)
+			out, err := exec.Command("git", "rev-parse", "HEAD:package.json").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := strings.TrimSpace(string(out))
+			blob := filepath.Join(dir, ".git", "objects", hash[:2], hash[2:])
+			if err := os.Rename(blob, blob+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := runCmd(t, "upgrade"); err == nil || !strings.Contains(err.Error(), "package.json") {
+				t.Fatalf("expected missing manifest error, got %v", err)
+			}
+			if got := readTestDatabaseSchemaVersion(t, path); got != 17 {
+				t.Fatalf("failed rebuild published schema %d", got)
+			}
+			if err := os.Rename(blob+".saved", blob); err != nil {
+				t.Fatal(err)
+			}
+			if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "4.0.3") {
+				t.Fatalf("retry: %v, %s", err, out)
+			}
+		})
+	}
+}
+
+func TestUpgradeKeepsFullHistoryInShallowCheckout(t *testing.T) {
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", packageJSON, "Add manifest")
+	addFileAndCommit(t, dir, "README", "example", "Update docs")
+	defer chdir(t, dir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".git", "pkgs.sqlite3")
+	setTestDatabaseSchemaVersion(t, path, 18)
+	tip, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundary := filepath.Join(dir, ".git", "shallow")
+	if err := os.WriteFile(boundary, tip, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "upgrade"); err == nil || !strings.Contains(err.Error(), "shallow") {
+		t.Fatalf("expected shallow history error, got %v", err)
+	}
+	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "express") {
+		t.Fatalf("list: %v, %s", err, out)
+	}
+	if got := readTestDatabaseSchemaVersion(t, path); got != 18 {
+		t.Fatalf("shallow checkout published schema %d", got)
+	}
+	if err := os.Remove(boundary); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "upgrade"); err != nil {
+		t.Fatal(err)
+	}
+	db, err := database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	branches, err := db.GetBranches()
+	if err != nil || len(branches) != 1 || branches[0].CommitCount != 2 {
+		t.Fatalf("rebuilt history: %+v, %v", branches, err)
+	}
+}
+
+func TestUpgradeUnavailableBranchAndStableIDs(t *testing.T) {
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", `{"dependencies":{"express":"4.0.3"}}`, "Add dependency")
+	defer chdir(t, dir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, ".git", "pkgs.sqlite3")
+	db, err := database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitBranch(t, dir, "feature")
+	if _, err := db.Exec(`
+		INSERT INTO branches(id, name, last_analyzed_sha) SELECT 3, 'feature', last_analyzed_sha FROM branches WHERE name='main';
+		INSERT INTO branches(id, name, last_analyzed_sha) VALUES (2, 'missing', '0000000000000000000000000000000000000000');
+		INSERT INTO packages(purl, ecosystem, name, license, enriched_at) VALUES ('pkg:npm/express','npm','express','MIT',CURRENT_TIMESTAMP);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	setTestDatabaseSchemaVersion(t, path, 17)
+	out, _, err := runCmd(t, "licenses", "--offline")
+	if err != nil || !strings.Contains(out, "MIT") {
+		t.Fatalf("offline licenses: %v, %s", err, out)
+	}
+	if got := readTestDatabaseSchemaVersion(t, path); got != 17 {
+		t.Fatalf("single revision query published schema %d", got)
+	}
+	if _, _, err := runCmd(t, "branch", "remove", "missing"); err != nil {
+		t.Fatal(err)
+	}
+	db, err = database.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	branch, err := db.GetBranch("feature")
+	if err != nil || branch.ID != 3 || branch.LastAnalyzedSHA == "" {
+		t.Fatalf("feature branch after upgrade: %+v, %v", branch, err)
+	}
+}

@@ -183,10 +183,10 @@ func TestOpen(t *testing.T) {
 }
 
 func TestOpenUpgradesSchema(t *testing.T) {
-	t.Run("upgrades version 5 in place and preserves rows", testUpgradeVersion5Schema)
+	t.Run("rolls back and retries a version 5 upgrade", testUpgradeVersion5Schema)
 	t.Run("rebuilds version 5 and preserves cached rows", testRebuildVersion5Schema)
 	t.Run("handles the origin column added without a version bump", testUpgradeVersion8Origin)
-	t.Run("adopts a current database created before index versioning", testAdoptLegacyCurrentIndex)
+	t.Run("reads a current database created before index versioning", testReadLegacyCurrentIndex)
 	t.Run("rejects a schema created by a newer binary", testRejectNewerSchema)
 	t.Run("rejects an index created by a newer binary", testRejectNewerIndex)
 	t.Run("rolls back a failed migration", testMigrationRollback)
@@ -195,7 +195,7 @@ func TestOpenUpgradesSchema(t *testing.T) {
 	t.Run("preserves database file permissions", testRebuildPreservesPermissions)
 }
 
-func testAdoptLegacyCurrentIndex(t *testing.T) {
+func testReadLegacyCurrentIndex(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "pkgs.sqlite3")
 	db, err := database.Create(dbPath)
 	if err != nil {
@@ -218,8 +218,8 @@ func testAdoptLegacyCurrentIndex(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&indexVersion); err != nil {
 		t.Fatalf("failed to read index version: %v", err)
 	}
-	if indexVersion != database.IndexVersion {
-		t.Errorf("expected index version %d, got %d", database.IndexVersion, indexVersion)
+	if indexVersion != 0 {
+		t.Errorf("read changed the stored index version to %d", indexVersion)
 	}
 }
 
@@ -298,8 +298,8 @@ func testUpgradeVersion5Schema(t *testing.T) {
 	if err := db.QueryRow("SELECT version FROM schema_info LIMIT 1").Scan(&version); err != nil {
 		t.Fatalf("failed to read schema version: %v", err)
 	}
-	if version != database.SchemaVersion {
-		t.Fatalf("expected schema version %d, got %d", database.SchemaVersion, version)
+	if version != 5 {
+		t.Fatalf("failed rebuild published schema %d", version)
 	}
 
 	var packageName string
@@ -310,12 +310,21 @@ func testUpgradeVersion5Schema(t *testing.T) {
 		t.Errorf("expected preserved package, got %q", packageName)
 	}
 
-	var direct int
-	if err := db.QueryRow("SELECT direct FROM dependency_snapshots WHERE id = 1").Scan(&direct); err != nil {
-		t.Fatalf("failed to read migrated snapshot: %v", err)
+	var requirement string
+	if err := db.QueryRow("SELECT requirement FROM dependency_snapshots WHERE id = 1").Scan(&requirement); err != nil || requirement != "8.0.0" {
+		t.Fatalf("original snapshot = %q: %v", requirement, err)
 	}
-	if direct != 0 {
-		t.Errorf("expected migrated direct value 0, got %d", direct)
+	rebuilt, _, err := database.OpenWithRebuild(dbPath, func(_, replacement *database.DB) error {
+		_, err := replacement.Exec("INSERT INTO dependency_snapshots (name) VALUES ('rails')")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rebuilt.Close() }()
+	var direct int
+	if err := db.QueryRow("SELECT direct FROM dependency_snapshots WHERE name = 'rails'").Scan(&direct); err != nil || direct != 0 {
+		t.Fatalf("rebuilt snapshot direct = %d: %v", direct, err)
 	}
 
 	var indexSQL string
@@ -1467,9 +1476,10 @@ func TestOpenCurrentReadOnlyDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
+	if _, err := db.Exec("PRAGMA user_version = 0"); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = db.Close() }()
 	if err := os.Chmod(path, 0444); err != nil {
 		t.Fatal(err)
 	}
@@ -1477,12 +1487,18 @@ func TestOpenCurrentReadOnlyDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.Chmod(dir, 0755) }()
-	db, err = database.Open(path)
+	reader, err := database.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = db.Close() }()
-	if _, err := db.GetBranches(); err != nil {
+	defer func() { _ = reader.Close() }()
+	if _, err := reader.GetBranches(); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := db.GetOrCreateBranch("feature"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.GetBranch("feature"); err != nil {
+		t.Fatalf("read-only connection missed a committed branch: %v", err)
 	}
 }

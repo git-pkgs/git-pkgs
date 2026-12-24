@@ -1,9 +1,9 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"sort"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
 	"github.com/git-pkgs/git-pkgs/internal/git"
@@ -42,32 +42,30 @@ func describeUpgradeResult(result database.UpgradeResult, subject string) string
 	return ""
 }
 
-func prepareRepositoryDatabase(repo *git.Repository) error {
-	if !database.Exists(repo.DatabasePath()) {
-		return nil
-	}
-	db, err := openDatabaseForRepository(repo)
-	if err != nil {
-		return err
-	}
-	return db.Close()
-}
+var errHistoryUnavailable = errors.New("incomplete Git history")
 
-func getDependenciesWithDB(
-	repo *git.Repository,
-	commitRef, branchName string,
-) ([]database.Dependency, *database.DB, error) {
-	if err := prepareRepositoryDatabase(repo); err != nil {
-		return nil, nil, err
+func getDependenciesWithDB(repo *git.Repository, commitRef, branchName string) ([]database.Dependency, *database.DB, error) {
+	if !database.Exists(repo.DatabasePath()) {
+		return repo.GetDependenciesWithDB(commitRef, branchName)
 	}
-	return repo.GetDependenciesWithDB(commitRef, branchName)
+	return repo.GetDependenciesWithOpener(commitRef, branchName, func() (*database.DB, error) {
+		db, err := openDatabaseForRepository(repo)
+		if !errors.Is(err, errHistoryUnavailable) {
+			return db, err
+		}
+		if upgradeNotice != nil {
+			_, _ = fmt.Fprintf(upgradeNotice, "warning: %v. Using a temporary cache for this revision.\n", err)
+		}
+		return database.OpenSnapshotCache(repo.DatabasePath())
+	})
 }
 
 func getDependencies(repo *git.Repository, commitRef, branchName string) ([]database.Dependency, error) {
-	if err := prepareRepositoryDatabase(repo); err != nil {
-		return nil, err
+	deps, db, err := getDependenciesWithDB(repo, commitRef, branchName)
+	if db != nil {
+		_ = db.Close()
 	}
-	return repo.GetDependencies(commitRef, branchName)
+	return deps, err
 }
 
 func openRepositoryDatabase(
@@ -86,15 +84,12 @@ func openRepositoryDatabase(
 		}
 
 		announced := false
-		sort.Slice(branches, func(i, j int) bool {
-			return branches[i].ID < branches[j].ID
-		})
 		for _, branch := range branches {
-			// On-demand snapshots have no tracked tip. The next query recreates them.
+			// Other open connections may still refer to these IDs.
+			if _, err := replacement.Exec("INSERT INTO branches (id, name) VALUES (?, ?)", branch.ID, branch.Name); err != nil {
+				return err
+			}
 			if branch.LastAnalyzedSHA == "" {
-				if _, err := replacement.GetOrCreateBranch(branch.Name); err != nil {
-					return err
-				}
 				continue
 			}
 			if !announced {
@@ -112,6 +107,7 @@ func openRepositoryDatabase(
 			idx := indexer.New(repo, replacement, indexer.Options{
 				Branch:            branch.Name,
 				Revision:          revision,
+				Incremental:       true,
 				Output:            output,
 				Quiet:             quiet,
 				FailOnCommitError: true,
@@ -121,8 +117,23 @@ func openRepositoryDatabase(
 				return fmt.Errorf("reindexing branch %q: %w", branch.Name, err)
 			}
 		}
-		return nil
+		return checkShallowHistory(repo, previous, replacement)
 	})
+}
+
+func checkShallowHistory(repo *git.Repository, previous, replacement *database.DB) error {
+	shallow, err := repo.ShallowCommits()
+	if err != nil || len(shallow) == 0 {
+		return err
+	}
+	missing, err := replacement.MissingHistory(previous)
+	if err != nil {
+		return err
+	}
+	if missing {
+		return fmt.Errorf("%w: fetch the missing history before upgrading this shallow checkout", errHistoryUnavailable)
+	}
+	return nil
 }
 
 func rebuildRevision(repo *git.Repository, branch database.BranchInfo) (string, error) {
@@ -132,7 +143,7 @@ func rebuildRevision(repo *git.Repository, branch database.BranchInfo) (string, 
 	if branch.LastAnalyzedSHA != "" && rebuildCommitExists(repo, branch.LastAnalyzedSHA) {
 		return branch.LastAnalyzedSHA, nil
 	}
-	return "", fmt.Errorf("tracked branch %q cannot be resolved", branch.Name)
+	return "", fmt.Errorf("%w: tracked branch %q cannot be resolved", errHistoryUnavailable, branch.Name)
 }
 
 func rebuildCommitExists(repo *git.Repository, revision string) bool {

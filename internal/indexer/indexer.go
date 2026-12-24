@@ -152,6 +152,7 @@ func (idx *Indexer) Run() (*Result, error) {
 	}
 	idx.progress.Println("Analyzing %d commits on %s...", len(commits), branch)
 
+	idx.analyzer.StrictReads = idx.opts.FailOnCommitError
 	idx.analyzer.SetRepoPath(idx.repo.WorkDir())
 	idx.analyzer.SetEcosystemFilter(idx.opts.EcosystemFilter)
 

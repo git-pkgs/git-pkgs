@@ -8,20 +8,18 @@ import (
 	"github.com/git-pkgs/git-pkgs/internal/database"
 )
 
-// GetDependencies returns dependencies at the specified commit, indexing on demand if needed.
-// The database is closed before returning.
-func (r *Repository) GetDependencies(commitRef, branchName string) ([]database.Dependency, error) {
-	deps, db, err := r.GetDependenciesWithDB(commitRef, branchName)
-	if db != nil {
-		_ = db.Close()
-	}
-	return deps, err
-}
-
 // GetDependenciesWithDB returns dependencies at the specified commit along with an open
 // database handle. The caller is responsible for closing the database.
 // This is useful for commands that need to cache enrichment data.
 func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]database.Dependency, *database.DB, error) {
+	return r.GetDependenciesWithOpener(commitRef, branchName, func() (*database.DB, error) {
+		db, _, err := database.OpenOrCreate(r.DatabasePath())
+		return db, err
+	})
+}
+
+// GetDependenciesWithOpener resolves the requested revision before opening its cache.
+func (r *Repository) GetDependenciesWithOpener(commitRef, branchName string, open func() (*database.DB, error)) ([]database.Dependency, *database.DB, error) {
 	if commitRef == "" {
 		commitRef = "HEAD"
 	}
@@ -38,19 +36,15 @@ func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]data
 	}
 
 	// Open or create database
-	dbPath := r.DatabasePath()
-	db, existed, err := database.OpenOrCreate(dbPath)
+	db, err := open()
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening database: %w", err)
 	}
 
 	// Determine branch name
 	if branchName == "" {
-		if existed {
-			// Try to use existing default branch
-			if branchInfo, err := db.GetDefaultBranch(); err == nil {
-				branchName = branchInfo.Name
-			}
+		if branchInfo, err := db.GetDefaultBranch(); err == nil {
+			branchName = branchInfo.Name
 		}
 		if branchName == "" {
 			// Fall back to current git branch
@@ -119,6 +113,7 @@ func (r *Repository) IndexCommitSnapshot(db *database.DB, branchID int64, sha st
 	}
 
 	a := analyzer.New()
+	a.StrictReads = true
 	a.SetEcosystemFilter(filter)
 	changes, err := a.DependenciesAtCommit(commit)
 	if err != nil {

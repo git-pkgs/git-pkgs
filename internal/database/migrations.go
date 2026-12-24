@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 )
 
 const (
@@ -55,8 +57,7 @@ var schemaMigrations = map[int]schemaMigration{
 	18: migrateSchema18To19,
 }
 
-// UpgradeSchema applies all pending schema migrations in one transaction.
-func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
+func (db *DB) upgrade(rebuild RebuildFunc) (result UpgradeResult, err error) {
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -68,8 +69,10 @@ func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
 	if err := conn.QueryRowContext(ctx, "SELECT version, user_version FROM schema_info, pragma_user_version LIMIT 1").Scan(&schema, &index); err != nil {
 		return result, fmt.Errorf("reading database versions: %w", err)
 	}
-	if schema == SchemaVersion && index == IndexVersion {
-		return UpgradeResult{FromSchemaVersion: schema, ToSchemaVersion: schema, FromIndexVersion: index, ToIndexVersion: index}, nil
+	// Released schema 19 databases predate the index marker.
+	legacy := schema == indexVersionIntroducedAtSchema && index == 0 && IndexVersion == initialIndexVersion
+	if schema == SchemaVersion && (index == IndexVersion || legacy) {
+		return UpgradeResult{FromSchemaVersion: schema, ToSchemaVersion: schema, FromIndexVersion: index, ToIndexVersion: IndexVersion}, nil
 	}
 
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", migrationBusyTimeoutMS)); err != nil {
@@ -78,12 +81,44 @@ func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return result, fmt.Errorf("locking database for schema upgrade: %w", err)
 	}
+	var dir string
 	defer func() {
 		if err != nil {
 			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		}
+		if dir != "" {
+			_, _ = conn.ExecContext(ctx, "DETACH DATABASE rebuilt")
+			_ = os.RemoveAll(dir)
+		}
 	}()
 
+	result, err = migrateSchema(ctx, conn)
+	if err != nil {
+		return result, err
+	}
+	if result.RequiresRebuild() {
+		if rebuild == nil {
+			return result, &RebuildRequiredError{CurrentVersion: result.FromIndexVersion, TargetVersion: IndexVersion}
+		}
+		dir, err = os.MkdirTemp(filepath.Dir(db.path), ".git-pkgs-rebuild-*")
+		if err != nil {
+			return result, err
+		}
+		if err := db.rebuildIndex(ctx, conn, rebuild, filepath.Join(dir, "index.sqlite3")); err != nil {
+			return result, err
+		}
+		result.Rebuilt = true
+		result.ToIndexVersion = IndexVersion
+	}
+
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return result, fmt.Errorf("committing schema upgrade: %w", err)
+	}
+	return result, nil
+}
+
+func migrateSchema(ctx context.Context, conn *sql.Conn) (UpgradeResult, error) {
+	var result UpgradeResult
 	currentVersion, err := schemaVersion(ctx, conn)
 	if err != nil {
 		return result, fmt.Errorf("reading schema version: %w", err)
@@ -137,19 +172,9 @@ func (db *DB) UpgradeSchema() (result UpgradeResult, err error) {
 	}
 
 	if startingVersion < indexVersionIntroducedAtSchema {
-		currentIndexVersion = rebuildRequiredIndexVersion
+		result.ToIndexVersion = rebuildRequiredIndexVersion
 	} else if IndexVersion == initialIndexVersion && currentIndexVersion == 0 {
-		currentIndexVersion = IndexVersion
-	}
-	if currentIndexVersion != result.ToIndexVersion {
-		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", currentIndexVersion)); err != nil {
-			return result, fmt.Errorf("setting index version to %d: %w", currentIndexVersion, err)
-		}
-		result.ToIndexVersion = currentIndexVersion
-	}
-
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return result, fmt.Errorf("committing schema upgrade: %w", err)
+		result.ToIndexVersion = IndexVersion
 	}
 	return result, nil
 }

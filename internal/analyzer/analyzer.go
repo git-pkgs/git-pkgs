@@ -88,6 +88,7 @@ type cachedDiff struct {
 }
 
 type Analyzer struct {
+	StrictReads     bool
 	blobCache       map[string]*manifests.ParseResult
 	diffCache       map[string]*cachedDiff
 	diffMu          sync.RWMutex
@@ -325,7 +326,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			continue
 		}
 		deps, err := a.parseManifestInTree(tree, path)
-		if err != nil || deps == nil {
+		if err != nil && a.StrictReads {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		if deps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(deps.Ecosystem) {
@@ -334,7 +338,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, deps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		for _, dep := range deps.Dependencies {
 			integrity := dep.Integrity
@@ -380,10 +387,16 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var beforeDeps *manifests.ParseResult
 		if parentTree != nil {
-			beforeDeps, _ = a.parseManifestInTree(parentTree, path)
+			beforeDeps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil && a.StrictReads {
+				return nil, fmt.Errorf("reading previous %s: %w", path, err)
+			}
 		}
 		afterDeps, err := a.parseManifestInTree(tree, path)
-		if err != nil || afterDeps == nil {
+		if err != nil && a.StrictReads {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		if afterDeps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(afterDeps.Ecosystem) {
@@ -397,7 +410,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, afterDeps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		// Build multi-maps by name for change detection, since lockfiles can
 		// contain the same package at multiple versions (e.g. npm hoisting).
@@ -585,7 +601,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var deps *manifests.ParseResult
 		if parentTree != nil {
-			deps, _ = a.parseManifestInTree(parentTree, path)
+			deps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil && a.StrictReads {
+				return nil, fmt.Errorf("reading previous %s: %w", path, err)
+			}
 		}
 		if deps == nil {
 			continue
@@ -705,14 +724,20 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 		}
 
 		result, err := a.parseManifestInTree(tree, f.Name)
-		if err != nil || result == nil {
+		if err != nil && a.StrictReads {
+			return fmt.Errorf("reading %s: %w", f.Name, err)
+		}
+		if result == nil {
 			return nil
 		}
 		if !a.allowsEcosystem(result.Ecosystem) {
 			return nil
 		}
 
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		if err != nil {
+			return err
+		}
 
 		for _, dep := range result.Dependencies {
 			integrity := dep.Integrity
@@ -750,9 +775,9 @@ type supplementKey struct {
 
 // parseSupplementsInDir reads all supplement files in the same directory as the given path
 // from the tree, and returns a map of name+version to integrity hash.
-func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supplementKey]string {
+func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) (map[supplementKey]string, error) {
 	if tree == nil {
-		return nil
+		return nil, nil
 	}
 
 	hashes := make(map[supplementKey]string)
@@ -765,8 +790,10 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		var err error
 		targetTree, err = tree.Tree(dir)
 		if err != nil {
-			// Directory doesn't exist in this tree
-			return hashes
+			if a.StrictReads {
+				return nil, err
+			}
+			return hashes, nil
 		}
 	}
 
@@ -790,7 +817,10 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 
 		result, err := a.parseManifestInTree(tree, fullPath)
-		if err != nil || result == nil {
+		if err != nil && a.StrictReads {
+			return nil, fmt.Errorf("reading %s: %w", fullPath, err)
+		}
+		if result == nil {
 			continue
 		}
 
@@ -801,7 +831,7 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 	}
 
-	return hashes
+	return hashes, nil
 }
 
 func readFileInRoot(r *os.Root, name string) ([]byte, error) {
