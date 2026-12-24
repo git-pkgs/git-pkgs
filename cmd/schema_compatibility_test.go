@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/git-pkgs/enrichment"
 	"github.com/git-pkgs/git-pkgs/cmd"
@@ -342,5 +343,101 @@ func TestCommandsWithPreSourceSnapshots(t *testing.T) {
 				t.Errorf("stored schema = %d, commits = %d, want %d and 1", schema, commits, version)
 			}
 		})
+	}
+}
+
+func TestBranchCommandsWithPreSourceSnapshots(t *testing.T) {
+	lock := func(name, version string) string {
+		return `{"lockfileVersion":3,"packages":{
+			"node_modules/` + name + `":{"version":"` + version + `"}
+		}}`
+	}
+	for _, version := range []int{17, 18} {
+		t.Run(strconv.Itoa(version), func(t *testing.T) {
+			dir := createTestRepo(t)
+			defer chdir(t, dir)()
+			addFileAndCommit(t, dir, "package-lock.json", lock("express", "4.0.1"), "Lock dependency")
+			runVulnsDiffGit(t, dir, "checkout", "-b", "feature")
+			addFileAndCommit(t, dir, "package-lock.json", lock("koa", "3.0.1"), "Update on feature")
+			runVulnsDiffGit(t, dir, "checkout", "main")
+			addFileAndCommit(t, dir, "package-lock.json", lock("express", "4.0.2"), "Update on main")
+			if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := runCmd(t, "branch", "add", "feature"); err != nil {
+				t.Fatal(err)
+			}
+			setTestDatabaseSchemaVersion(t, dir, version, true)
+			// The index does not have this commit, so nothing should report it.
+			addFileAndCommit(t, dir, "package-lock.json", lock("express", "4.0.3"), "Unindexed update")
+
+			for _, tc := range []struct {
+				args []string
+				want string
+			}{
+				{[]string{"tree"}, "4.0.2"},
+				{[]string{"tree", "--branch", "feature"}, "koa"},
+				{[]string{"tree", "--commit", "HEAD~2"}, "4.0.1"},
+				{[]string{"tree", "--commit", "feature"}, "No dependencies found."},
+			} {
+				out, _, err := runCmd(t, tc.args...)
+				if err != nil || !strings.Contains(out, tc.want) {
+					t.Errorf("%v: %v, want %q in %s", tc.args, err, tc.want, out)
+				}
+			}
+
+			db, err := database.Open(filepath.Join(dir, ".git", "pkgs.sqlite3"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			for branch, name := range map[string]string{"main": "express", "feature": "koa"} {
+				// Mark only the branch's own package as synced, so the command
+				// stays offline only when it reads the right branch.
+				if _, err := db.Exec(`DELETE FROM packages`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.Exec(`INSERT INTO packages(purl, ecosystem, name, vulns_synced_at)
+					VALUES (?,'npm',?,?)`, "pkg:npm/"+name, name, time.Now().Format(time.RFC3339)); err != nil {
+					t.Fatal(err)
+				}
+				out, _, err := runCmd(t, "vulns", "sync", "--branch", branch)
+				if err != nil || !strings.Contains(out, "All packages already synced.") {
+					t.Errorf("vulns sync on %s: %v, got %s", branch, err, out)
+				}
+			}
+		})
+	}
+}
+
+func TestBranchCommandsSuggestUpgradeWhenHistoryIsMissing(t *testing.T) {
+	dir := createTestRepo(t)
+	defer chdir(t, dir)()
+	addFileAndCommit(t, dir, "package.json", `{"name":"example","dependencies":{"express":"4.0.1"}}`, "Add dependency")
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+	setTestDatabaseSchemaVersion(t, dir, 18, true)
+	db, err := database.Open(filepath.Join(dir, ".git", "pkgs.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	missing := strings.Repeat("ab", 20)
+	if _, err := db.Exec("UPDATE commits SET sha = ?", missing); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{{"tree"}, {"vulns", "sync"}} {
+		_, _, err := runCmd(t, args...)
+		if err == nil {
+			t.Errorf("%v succeeded without the indexed commit", args)
+			continue
+		}
+		for _, want := range []string{missing, "git pkgs upgrade"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%v error = %q, want %q", args, err, want)
+			}
+		}
 	}
 }
