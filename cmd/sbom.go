@@ -604,7 +604,8 @@ func selectSBOMLicenses(
 // getSBOMPackageData returns package-level enrichment keyed by package PURL.
 // When the database cannot cache repository parents, it returns no repositories
 // or parents and reports ancestryCached as false. When a lookup fails, it
-// returns the cached packages with the error.
+// returns what the cache has with the error, including packages that were only
+// looked up again for a missing repository.
 func getSBOMPackageData(
 	db *database.DB,
 	purls []string,
@@ -633,17 +634,20 @@ func getSBOMPackageData(
 		uncachedPurls = nil
 		for _, purlStr := range purls {
 			cachedPackage, ok := cached[purlStr]
-			cachedParent, parentOK := cachedParents[purlStr]
-			if !ok || (ancestryCached && !parentOK) {
+			if !ok {
 				uncachedPurls = append(uncachedPurls, purlStr)
 				continue
 			}
 			data := sbomPackageData{license: cachedPackage.License}
+			cachedParent := cachedParents[purlStr]
 			if cachedParent != nil {
-				data.repository = cachedParent.RepositoryURL
+				data.repository = cachedParent.RepositoryURL.String
 				data.parent = cachedParent.Parent
 			}
 			result[purlStr] = data
+			if ancestryCached && (cachedParent == nil || !cachedParent.RepositoryURL.Valid) {
+				uncachedPurls = append(uncachedPurls, purlStr)
+			}
 		}
 	}
 

@@ -50,11 +50,11 @@ func TestRepositoryParentCacheRoundTrip(t *testing.T) {
 	if got := cached["pkg:npm/%40plotly/d3"].Parent; !reflect.DeepEqual(got, parent) {
 		t.Errorf("@plotly/d3 parent = %+v, want %+v", got, parent)
 	}
-	if got := cached["pkg:npm/%40plotly/d3"].RepositoryURL; got != "https://github.com/plotly/d3" {
+	if got := cached["pkg:npm/%40plotly/d3"].RepositoryURL.String; got != "https://github.com/plotly/d3" {
 		t.Errorf("@plotly/d3 repository = %q, want https://github.com/plotly/d3", got)
 	}
-	if lodash := cached["pkg:npm/lodash"]; lodash == nil || lodash.Parent != nil {
-		t.Errorf("lodash = %+v, want a cached lookup with no parent", lodash)
+	if lodash := cached["pkg:npm/lodash"]; lodash == nil || lodash.Parent != nil || !lodash.RepositoryURL.Valid {
+		t.Errorf("lodash = %+v, want a cached lookup with no parent and an empty repository", lodash)
 	}
 
 	// Saving the parent must keep the license cached by SavePackageEnrichment.
@@ -92,10 +92,11 @@ func TestRepositoryParentCacheExcludesStaleEntries(t *testing.T) {
 	}
 }
 
-func TestRepositoryParentCacheExcludesEntriesWithoutRepositoryURL(t *testing.T) {
+func TestRepositoryParentCacheMarksEntriesWithoutRepositoryURL(t *testing.T) {
 	db := createRepositoryParentTestDB(t)
+	parent := &database.RepositoryParent{FullName: "d3/d3"}
 	if err := db.SavePackageRepositoryParentBatch([]database.PackageRepositoryParentData{
-		{PURL: "pkg:npm/lodash", Ecosystem: "npm", Name: "lodash"},
+		{PURL: "pkg:npm/%40plotly/d3", Ecosystem: "npm", Name: "@plotly/d3", Parent: parent},
 	}); err != nil {
 		t.Fatalf("SavePackageRepositoryParentBatch: %v", err)
 	}
@@ -103,9 +104,13 @@ func TestRepositoryParentCacheExcludesEntriesWithoutRepositoryURL(t *testing.T) 
 	if _, err := db.Exec("UPDATE packages SET repository_url = NULL"); err != nil {
 		t.Fatal(err)
 	}
-	cached, err := db.GetCachedRepositoryParents([]string{"pkg:npm/lodash"}, time.Hour)
-	if err != nil || len(cached) != 0 {
-		t.Errorf("cached = %+v, error = %v, want the entry treated as uncached", cached, err)
+	cached, err := db.GetCachedRepositoryParents([]string{"pkg:npm/%40plotly/d3"}, time.Hour)
+	if err != nil {
+		t.Fatalf("GetCachedRepositoryParents: %v", err)
+	}
+	d3 := cached["pkg:npm/%40plotly/d3"]
+	if d3 == nil || d3.RepositoryURL.Valid || !reflect.DeepEqual(d3.Parent, parent) {
+		t.Errorf("@plotly/d3 = %+v, want its parent and no valid repository", d3)
 	}
 }
 

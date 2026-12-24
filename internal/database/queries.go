@@ -2424,10 +2424,11 @@ type RepositoryParent struct {
 
 // CachedRepositoryParent is a cached lookup of a package's source repository
 // and its parent. RepositoryURL is empty when the package has no known
-// repository, and Parent is nil when it has no declared parent.
+// repository, and not valid when the lookup was cached before repository URLs
+// were stored. Parent is nil when the package has no declared parent.
 type CachedRepositoryParent struct {
 	PURL          string
-	RepositoryURL string
+	RepositoryURL sql.NullString
 	Parent        *RepositoryParent
 	SyncedAt      time.Time
 }
@@ -2457,8 +2458,7 @@ func (db *DB) HasRepositoryParentCache() (bool, error) {
 }
 
 // GetCachedRepositoryParents returns cached repository parent lookups for the
-// given PURLs that aren't stale. Lookups cached before repository URLs were
-// stored have a NULL repository_url and are left out, so they are fetched again.
+// given PURLs that aren't stale.
 func (db *DB) GetCachedRepositoryParents(purls []string, staleDuration time.Duration) (map[string]*CachedRepositoryParent, error) {
 	result := make(map[string]*CachedRepositoryParent)
 	if len(purls) == 0 {
@@ -2485,7 +2485,7 @@ func (db *DB) GetCachedRepositoryParents(purls []string, staleDuration time.Dura
 
 		query := `SELECT purl, repository_url, repository_parent, repository_parent_synced_at
 			FROM packages
-			WHERE repository_url IS NOT NULL AND repository_parent_synced_at >= ? AND purl IN (` + strings.Join(placeholders, ",") + `)`
+			WHERE repository_parent_synced_at >= ? AND purl IN (` + strings.Join(placeholders, ",") + `)`
 
 		rows, err := db.Query(query, args...)
 		if err != nil {

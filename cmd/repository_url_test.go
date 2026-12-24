@@ -52,11 +52,10 @@ func TestSBOMIncludesRepositoryURLs(t *testing.T) {
 	}
 }
 
-func TestSBOMFetchesRepositoryURLsMissingFromCache(t *testing.T) {
-	repoDir := setupAncestrySBOMRepo(t)
-	runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
-
-	// Lookups cached by versions that did not store the repository URL.
+// clearCachedRepositoryURLs leaves the lookups the way versions that did not
+// store the repository URL cached them.
+func clearCachedRepositoryURLs(t *testing.T, repoDir string) {
+	t.Helper()
 	db, err := database.Open(filepath.Join(repoDir, ".git", "pkgs.sqlite3"))
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -65,6 +64,12 @@ func TestSBOMFetchesRepositoryURLsMissingFromCache(t *testing.T) {
 		t.Fatalf("clear repository URLs: %v", err)
 	}
 	_ = db.Close()
+}
+
+func TestSBOMFetchesRepositoryURLsMissingFromCache(t *testing.T) {
+	repoDir := setupAncestrySBOMRepo(t)
+	runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
+	clearCachedRepositoryURLs(t, repoDir)
 
 	document, output := runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
 	assertSBOMRepositoryURLs(t, document, output)
@@ -95,6 +100,30 @@ func TestSBOMKeepsCachedRepositoryURLsWhenLookupFails(t *testing.T) {
 		t.Fatalf("parse SBOM: %v\n%s", err, stdout)
 	}
 	assertSBOMRepositoryURLs(t, document, stdout)
+}
+
+func TestGetSBOMPackageDataKeepsCacheWhenRepositoryLookupFails(t *testing.T) {
+	repoDir := setupAncestrySBOMRepo(t)
+	runAncestrySBOM(t, &ancestryEnrichmentClient{t: t})
+	clearCachedRepositoryURLs(t, repoDir)
+
+	db, err := database.Open(filepath.Join(repoDir, ".git", "pkgs.sqlite3"))
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	original := NewEnrichmentClient
+	NewEnrichmentClient = func(...enrichment.Option) (enrichment.Client, error) { return &failingLookupClient{}, nil }
+	defer func() { NewEnrichmentClient = original }()
+
+	packages, _, err := getSBOMPackageData(db, []string{plotlyD3PURL}, nil)
+	if err == nil {
+		t.Error("expected the lookup error")
+	}
+	if d3 := packages[plotlyD3PURL]; d3.license == "" || d3.parent == nil {
+		t.Errorf("@plotly/d3 = %+v, want its cached license and parent", d3)
+	}
 }
 
 func TestSBOMOmitsRepositoryURLs(t *testing.T) {
