@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
 	"github.com/git-pkgs/git-pkgs/internal/git"
@@ -14,7 +15,8 @@ func addUpgradeCmd(parent *cobra.Command) {
 		Use:   "upgrade",
 		Short: "Upgrade database to latest schema version",
 		Long: `Upgrade the git-pkgs database to the latest schema version.
-This rebuilds the database from scratch if the schema has changed.`,
+This rebuilds the database from scratch if the schema has changed.
+Every tracked branch is reindexed, and the default branch stays the default.`,
 		RunE: runUpgrade,
 	}
 
@@ -61,13 +63,18 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Upgrading database from schema v%d to v%d...\n", currentVersion, database.SchemaVersion)
 	}
 
-	// Get the branch name before closing
-	branchInfo, err := db.GetDefaultBranch()
+	// Get the tracked branches before closing. The default branch is the one
+	// with the lowest id, so reindexing in id order keeps it the default.
+	branches, err := db.GetBranches()
 	if err != nil {
 		_ = db.Close()
 		return fmt.Errorf("getting branch info: %w", err)
 	}
-	branch := branchInfo.Name
+	if len(branches) == 0 {
+		_ = db.Close()
+		return fmt.Errorf("getting branch info: no tracked branch")
+	}
+	sort.Slice(branches, func(i, j int) bool { return branches[i].ID < branches[j].ID })
 
 	if err := db.Close(); err != nil {
 		return fmt.Errorf("closing database: %w", err)
@@ -80,15 +87,36 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	idx := indexer.New(repo, db, indexer.Options{
-		Branch: branch,
-		Output: cmd.OutOrStdout(),
-		Quiet:  quiet,
-	})
+	var result *indexer.Result
+	for i, branch := range branches {
+		// A branch deleted from the repository since it was tracked has
+		// nothing left to index. The default branch must be there.
+		if i > 0 {
+			if _, err := repo.ResolveRevision(branch.Name); err != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: tracked branch %q is no longer in the repository and was not reindexed\n", branch.Name)
+				continue
+			}
+		}
 
-	result, err := idx.Run()
-	if err != nil {
-		return fmt.Errorf("indexing: %w", err)
+		idx := indexer.New(repo, db, indexer.Options{
+			Branch: branch.Name,
+			Output: cmd.OutOrStdout(),
+			Quiet:  quiet,
+		})
+
+		branchResult, err := idx.Run()
+		if err != nil {
+			if i == 0 {
+				return fmt.Errorf("indexing: %w", err)
+			}
+			return fmt.Errorf("indexing branch %q: %w", branch.Name, err)
+		}
+		if i == 0 {
+			result = branchResult
+		} else if !quiet {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Reindexed branch %q: %d commits, %d with dependency changes\n",
+				branch.Name, branchResult.CommitsAnalyzed, branchResult.CommitsWithChanges)
+		}
 	}
 
 	if !quiet {
