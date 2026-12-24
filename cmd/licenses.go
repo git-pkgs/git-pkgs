@@ -1043,6 +1043,14 @@ func computeLicenseDrift(db *database.DB, deps []database.Dependency, offline bo
 
 	seenDeps := make(map[string]bool)
 	for _, dep := range deps {
+		if isOffRegistryPURL(dep.PURL) {
+			key := dep.PURL + "\x00" + dep.ManifestPath
+			if !seenDeps[key] {
+				seenDeps[key] = true
+				result.Summary.UnresolvedDependencies++
+			}
+			continue
+		}
 		packagePURL := licensePackagePURLForDependency(dep)
 		versionedPURL := versionedPURLForDependency(dep)
 		key := packagePURL + "\x00" + dep.Requirement + "\x00" + dep.ManifestPath

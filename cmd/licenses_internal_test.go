@@ -351,6 +351,21 @@ func TestOutputLicenseDriftCSV(t *testing.T) {
 	}
 }
 
+func TestLicenseDriftCountsOffRegistryAsUnresolved(t *testing.T) {
+	fromGit := database.Dependency{
+		Name: "fork", Ecosystem: "npm", Requirement: "1.0.0",
+		PURL:         "pkg:npm/fork@1.0.0?vcs_url=git%2Bssh:%2F%2Fgit%40github.com%2Fowner%2Ffork.git%402222222222222222222222222222222222222222",
+		ManifestPath: "package-lock.json", ManifestKind: manifestKindLockfile,
+	}
+	result, err := computeLicenseDrift(nil, []database.Dependency{fromGit, fromGit}, true)
+	if err != nil {
+		t.Fatalf("computeLicenseDrift: %v", err)
+	}
+	if result.Summary.UnresolvedDependencies != 1 || result.Summary.CheckedDependencies != 0 {
+		t.Fatalf("summary = %+v, want one unresolved and none checked", result.Summary)
+	}
+}
+
 func TestOutputLicenseDriftText(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
