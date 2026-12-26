@@ -676,7 +676,7 @@ After updating git-pkgs, you may need to rebuild the database if the schema has 
 git pkgs upgrade
 ```
 
-This is detected automatically and you'll see a message if an upgrade is needed. Every tracked branch is reindexed, and the default branch stays the default.
+This is detected automatically and you'll see a message if an upgrade is needed. Every tracked branch is reindexed, and the default branch stays the default. Your notes and the cached package, version and vulnerability data are kept.
 
 ### Show database schema
 
