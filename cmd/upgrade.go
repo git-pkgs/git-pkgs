@@ -18,7 +18,8 @@ func addUpgradeCmd(parent *cobra.Command) {
 		Use:   "upgrade",
 		Short: "Upgrade database to latest schema version",
 		Long: `Upgrade the git-pkgs database to the latest schema version.
-This rebuilds the database from scratch if the schema has changed.
+This rebuilds the database from the Git history if the schema has changed.
+Notes and cached package data are carried over.
 Every tracked branch is reindexed, and the default branch stays the default.
 The existing database is replaced only once the rebuild has finished,
 so an upgrade that fails leaves it as it was.`,
@@ -100,7 +101,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 	defer func() { _ = database.Remove(upgradePath) }()
 
-	result, err := buildUpgradedDatabase(cmd, repo, upgradePath, branches, quiet)
+	result, err := buildUpgradedDatabase(cmd, repo, upgradePath, dbPath, branches, quiet)
 	if err != nil {
 		return err
 	}
@@ -140,8 +141,9 @@ func newUpgradePath(dbPath string) (string, error) {
 	return file.Name(), nil
 }
 
-// buildUpgradedDatabase indexes branches into a new database at path and closes it.
-func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path string, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
+// buildUpgradedDatabase indexes branches into a new database at path, copies the
+// notes and caches of the one at previousPath, and closes it.
+func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path, previousPath string, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
 	db, err := database.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("creating database: %w", err)
@@ -149,6 +151,11 @@ func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path string
 
 	result, err := reindexBranches(cmd, repo, db, branches, quiet)
 	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	if err := db.CopyLocalData(previousPath); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
