@@ -1,0 +1,149 @@
+package indexer
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/git-pkgs/git-pkgs/internal/database"
+)
+
+func TestRunIndexesShallowBoundary(t *testing.T) {
+	commitManifest := func(t *testing.T, dir, version, message string) {
+		t.Helper()
+		content := `{"name":"example","dependencies":{"express":"` + version + `"}}`
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		testGit(t, dir, "add", "package.json")
+		testGit(t, dir, "commit", "-m", message)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		mergeTip bool
+		hideRoot bool
+	}{
+		{name: "ordinary commit"},
+		{name: "merge commit", mergeTip: true},
+		{name: "ordinary commit without log.showRoot", hideRoot: true},
+		{name: "merge commit without log.showRoot", mergeTip: true, hideRoot: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := t.TempDir()
+			testGit(t, origin, "init", "--initial-branch=main")
+			testGit(t, origin, "config", "user.email", "test@example.com")
+			testGit(t, origin, "config", "user.name", "Test User")
+			testGit(t, origin, "config", "commit.gpgsign", "false")
+			commitManifest(t, origin, "4.0.1", "Add express")
+			commitManifest(t, origin, "4.0.2", "Update express")
+			if tc.mergeTip {
+				testGit(t, origin, "checkout", "-b", "feature")
+				testGit(t, origin, "commit", "--allow-empty", "-m", "Feature")
+				testGit(t, origin, "checkout", "main")
+				testGit(t, origin, "merge", "--no-ff", "-m", "Merge feature", "feature")
+			}
+
+			dir := t.TempDir()
+			testGit(t, dir, "init", "--initial-branch=work")
+			if tc.hideRoot {
+				testGit(t, dir, "config", "log.showRoot", "false")
+			}
+			testGit(t, dir, "fetch", "--depth=1", origin, "main")
+			testGit(t, dir, "checkout", "-b", "main", "FETCH_HEAD")
+
+			idx := setupTestIndexer(t, dir)
+			idx.opts.Branch = "main"
+			idx.opts.Quiet = true
+			result, err := idx.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.CommitsAnalyzed != 1 || result.CommitsWithChanges != 1 {
+				t.Errorf("analyzed %d commits, %d with changes, want 1 and 1", result.CommitsAnalyzed, result.CommitsWithChanges)
+			}
+			assertLatestVersion(t, idx.db, "4.0.2")
+
+			// The next shallow fetch leaves another boundary with no path back
+			// to the indexed one.
+			commitManifest(t, origin, "4.0.3", "Update express again")
+			commitManifest(t, origin, "4.0.4", "Update express once more")
+			testGit(t, dir, "fetch", "--depth=1", origin, "main")
+			testGit(t, dir, "reset", "--hard", "FETCH_HEAD")
+			next := New(idx.repo, idx.db, Options{Branch: "main", Quiet: true, Incremental: true})
+			if _, err := next.Run(); err != nil {
+				t.Fatal(err)
+			}
+			assertLatestVersion(t, idx.db, "4.0.4")
+		})
+	}
+}
+
+func TestRunShallowBoundaryEmptiesManifest(t *testing.T) {
+	origin := t.TempDir()
+	testGit(t, origin, "init", "--initial-branch=main")
+	testGit(t, origin, "config", "user.email", "test@example.com")
+	testGit(t, origin, "config", "user.name", "Test User")
+	testGit(t, origin, "config", "commit.gpgsign", "false")
+	commit := func(content, message string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(origin, "package.json"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		testGit(t, origin, "add", "package.json")
+		testGit(t, origin, "commit", "-m", message)
+	}
+	commit(`{"name":"example","dependencies":{"express":"4.0.1"}}`, "Add express")
+
+	dir := t.TempDir()
+	testGit(t, dir, "init", "--initial-branch=work")
+	testGit(t, dir, "fetch", "--depth=1", origin, "main")
+	testGit(t, dir, "checkout", "-b", "main", "FETCH_HEAD")
+	idx := setupTestIndexer(t, dir)
+	idx.opts.Branch = "main"
+	idx.opts.Quiet = true
+	if _, err := idx.Run(); err != nil {
+		t.Fatal(err)
+	}
+	assertLatestVersion(t, idx.db, "4.0.1")
+
+	commit(`{"name":"example"}`, "Remove express")
+	commit(`{"name":"example","private":true}`, "Make private")
+	testGit(t, dir, "fetch", "--depth=1", origin, "main")
+	testGit(t, dir, "reset", "--hard", "FETCH_HEAD")
+	next := New(idx.repo, idx.db, Options{Branch: "main", Quiet: true, Incremental: true})
+	if _, err := next.Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	branch, err := idx.db.GetBranch("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := idx.db.GetLastSnapshot(branch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := convertDBSnapshot(snapshot); len(got) != 0 {
+		for key := range got {
+			if key.Name != "_EMPTY_MARKER_" {
+				t.Errorf("last snapshot still contains %+v", key)
+			}
+		}
+	}
+}
+
+func assertLatestVersion(t *testing.T, db *database.DB, want string) {
+	t.Helper()
+	branch, err := db.GetBranch("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps, err := db.GetLatestDependencies(branch.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 1 || deps[0].Name != "express" || deps[0].Requirement != want {
+		t.Errorf("latest dependencies = %+v, want only express %s", deps, want)
+	}
+}

@@ -162,6 +162,20 @@ func (r *Repository) CommitObject(hash plumbing.Hash) (*object.Commit, error) {
 	return r.repo.CommitObject(hash)
 }
 
+// ShallowCommits returns the boundary commits of a shallow clone. Git treats
+// them as roots, although the commit objects still list their parents.
+func (r *Repository) ShallowCommits() (map[plumbing.Hash]bool, error) {
+	hashes, err := r.repo.Storer.Shallow()
+	if err != nil {
+		return nil, err
+	}
+	shallow := make(map[plumbing.Hash]bool, len(hashes))
+	for _, hash := range hashes {
+		shallow[hash] = true
+	}
+	return shallow, nil
+}
+
 // Tags returns a map of commit SHA to tag names for all tags in the repository.
 func (r *Repository) Tags() (map[string][]string, error) {
 	result := make(map[string][]string)

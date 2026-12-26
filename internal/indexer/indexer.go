@@ -3,6 +3,7 @@ package indexer
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"strings"
 
@@ -140,6 +141,10 @@ func (idx *Indexer) Run() (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
+	shallow, err := idx.repo.ShallowCommits()
+	if err != nil {
+		return nil, fmt.Errorf("reading shallow commits: %w", err)
+	}
 
 	if !idx.opts.Quiet {
 		idx.progress = progress.New(idx.opts.Output)
@@ -183,6 +188,13 @@ func (idx *Indexer) Run() (*Result, error) {
 				continue
 			}
 
+			if shallow[hash] {
+				// The parents may not be available, so index the whole tree. The
+				// prefetched diff can be empty here, e.g. with log.showRoot=false.
+				commit.ParentHashes = nil
+				idx.analyzer.DropCachedDiff(hash.String())
+			}
+
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
 			if err != nil {
 				continue
@@ -218,6 +230,13 @@ func (idx *Indexer) Run() (*Result, error) {
 						Removed:     license.Removed,
 					})
 				}
+			}
+
+			if analysisResult != nil && !hasChanges && !maps.Equal(snapshot, analysisResult.Snapshot) {
+				// A shallow boundary can empty a manifest without a change to
+				// record. Keep the new snapshot, and store it below.
+				snapshot = analysisResult.Snapshot
+				lastSHAWithChanges = sha
 			}
 
 			if hasChanges {
