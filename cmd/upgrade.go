@@ -165,6 +165,11 @@ func buildUpgradedDatabase(cmd *cobra.Command, repo *git.Repository, path string
 
 // reindexBranches indexes branches into db in order and returns the result of the first, the default branch.
 func reindexBranches(cmd *cobra.Command, repo *git.Repository, db *database.DB, branches []database.BranchInfo, quiet bool) (*indexer.Result, error) {
+	ecosystemFilter, err := repo.EcosystemFilter()
+	if err != nil {
+		return nil, fmt.Errorf("loading ecosystem config: %w", err)
+	}
+
 	var result *indexer.Result
 	for i, branch := range branches {
 		// A branch deleted from the repository since it was tracked has
@@ -177,9 +182,10 @@ func reindexBranches(cmd *cobra.Command, repo *git.Repository, db *database.DB, 
 		}
 
 		idx := indexer.New(repo, db, indexer.Options{
-			Branch: branch.Name,
-			Output: cmd.OutOrStdout(),
-			Quiet:  quiet,
+			Branch:          branch.Name,
+			Output:          cmd.OutOrStdout(),
+			Quiet:           quiet,
+			EcosystemFilter: ecosystemFilter,
 		})
 
 		branchResult, err := idx.Run()
