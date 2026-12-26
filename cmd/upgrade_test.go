@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
 )
@@ -229,6 +230,94 @@ func TestUpgradeStopsWhileTheDatabaseIsInUse(t *testing.T) {
 		t.Errorf("schema version after upgrade = %d, want %d", version, database.SchemaVersion)
 	}
 	assertNoUpgradeFiles(t, dbPath)
+}
+
+func TestUpgradeKeepsNotesAndCaches(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "package.json", `{
+  "name": "example",
+  "dependencies": {"express": "4.18.2"}
+}`, "Add express")
+
+	cleanup := chdir(t, repoDir)
+	defer cleanup()
+
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatalf("init failed: %v", err)
+	}
+	const packagePURL = "pkg:npm/express"
+	if _, _, err := runCmd(t, "notes", "add", packagePURL, "-m", "Review before updating"); err != nil {
+		t.Fatalf("notes add failed: %v", err)
+	}
+	dbPath := filepath.Join(repoDir, ".git", "pkgs.sqlite3")
+	seedUpgradeCaches(t, dbPath, packagePURL)
+	const olderVersion = 15
+	setTestDatabaseSchemaVersion(t, repoDir, olderVersion, true)
+
+	if _, _, err := runCmd(t, "upgrade"); err != nil {
+		t.Fatalf("upgrade failed: %v", err)
+	}
+
+	version, _, snapshots := upgradeTestState(t, dbPath)
+	if version != database.SchemaVersion || snapshots != 1 {
+		t.Errorf("after upgrade: schema version %d with %d snapshots, want %d with 1", version, snapshots, database.SchemaVersion)
+	}
+	stdout, _, err := runCmd(t, "notes", "list")
+	if err != nil {
+		t.Fatalf("notes list failed: %v", err)
+	}
+	if !strings.Contains(stdout, packagePURL) || !strings.Contains(stdout, "Review before updating") {
+		t.Errorf("notes after upgrade = %q, want the note on %s", stdout, packagePURL)
+	}
+	stdout, stderr, err := runCmd(t, "licenses", "--offline")
+	if err != nil {
+		t.Fatalf("licenses --offline failed: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stdout, "MIT") {
+		t.Errorf("licenses after upgrade = %q, want the cached MIT", stdout)
+	}
+
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	versions, err := db.GetCachedVersionList(packagePURL, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versions) != 1 {
+		t.Errorf("cached versions after upgrade = %+v, want one", versions)
+	}
+	vulns, err := db.GetVulnerabilitiesForPackage("npm", "express")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vulns) != 1 || vulns[0].ID != "GHSA-test" {
+		t.Errorf("cached vulnerabilities after upgrade = %+v, want GHSA-test", vulns)
+	}
+	assertNoUpgradeFiles(t, dbPath)
+}
+
+func seedUpgradeCaches(t *testing.T, dbPath, packagePURL string) {
+	t.Helper()
+	db, err := database.Open(dbPath)
+	if err != nil {
+		t.Fatalf("opening database: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	versions := []database.CachedVersion{{PURL: packagePURL + "@4.18.2", PackagePURL: packagePURL, License: "MIT"}}
+	for _, err := range []error{
+		db.SavePackageEnrichment(packagePURL, "npm", "express", "4.18.2", "MIT", "", "test"),
+		db.SaveVersionList(packagePURL, versions),
+		db.InsertVulnerability(database.Vulnerability{ID: "GHSA-test", Severity: "high"}),
+		db.InsertVulnerabilityPackage(database.VulnerabilityPackage{VulnerabilityID: "GHSA-test", Ecosystem: "npm", PackageName: "express"}),
+	} {
+		if err != nil {
+			t.Fatalf("filling caches: %v", err)
+		}
+	}
 }
 
 func renameBranch(t *testing.T, repoDir, name string) {
