@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
 	"github.com/git-pkgs/git-pkgs/internal/git"
@@ -90,10 +91,7 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	// Nothing cleans up after an interrupted upgrade, so remove what it left.
-	leftovers, _ := filepath.Glob(dbPath + ".upgrade-*")
-	for _, leftover := range leftovers {
-		_ = database.Remove(leftover)
-	}
+	removeUpgradeFiles(dbPath)
 
 	// Rebuild in a separate file; the rename replaces the original only after the rebuild succeeds.
 	upgradePath, err := newUpgradePath(dbPath)
@@ -116,6 +114,18 @@ func runUpgrade(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// removeUpgradeFiles removes the upgrade files beside the database at dbPath.
+// The path can contain characters that filepath.Glob would read as a pattern.
+func removeUpgradeFiles(dbPath string) {
+	dir, prefix := filepath.Dir(dbPath), filepath.Base(dbPath)+".upgrade-"
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			_ = database.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
 }
 
 // newUpgradePath reserves an unused file name beside the database at dbPath.
