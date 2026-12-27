@@ -102,3 +102,33 @@ func TestDiffFileReportsSourceOnlyChange(t *testing.T) {
 		t.Errorf("unexpected modified entry: %+v", entry)
 	}
 }
+
+func TestParseFileAndLockfilePreservePathForIdentification(t *testing.T) {
+	dir := t.TempDir()
+	wfDir := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wfPath := filepath.Join(wfDir, "ci.yml")
+	content := "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+	if err := os.WriteFile(wfPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// parseFile without --filename should recognize .github/workflows/ci.yml via its path.
+	parsed, err := parseFile(wfPath, "")
+	if err != nil {
+		t.Fatalf("parseFile(%q) failed: %v", wfPath, err)
+	}
+	if len(parsed.Dependencies) == 0 {
+		t.Fatalf("expected dependencies from %q, got none", wfPath)
+	}
+
+	// parseLockfile should also pass the path to manifests.Identify (not just filepath.Base).
+	// A bare "ci.yml" is unrecognized, whereas ".github/workflows/ci.yml" is recognized as
+	// github-actions (and then rejected only because it is a manifest, not a lockfile, or parsed).
+	_, _, err = parseLockfile(wfPath)
+	if err != nil && strings.Contains(err.Error(), "unrecognized lockfile") {
+		t.Fatalf("parseLockfile(%q) failed to identify path-dependent file: %v", wfPath, err)
+	}
+}

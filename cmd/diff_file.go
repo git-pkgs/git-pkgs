@@ -69,8 +69,10 @@ type parsedDiffFile struct {
 
 func parseFile(filename, defaultFilename string) (parsedDiffFile, error) {
 	name := defaultFilename
+	parseName := defaultFilename
 	if name == "" {
 		name = filepath.Base(filename)
+		parseName = filepath.ToSlash(filename)
 	}
 
 	data, err := os.ReadFile(filename)
@@ -81,9 +83,9 @@ func parseFile(filename, defaultFilename string) (parsedDiffFile, error) {
 		return parsedDiffFile{ManifestPath: name}, nil
 	}
 
-	// Use defaultFilename as-is if provided (preserves path for manifest identification)
-	// Otherwise use base name of the actual file
-	result, err := manifests.Parse(name, data)
+	// Pass defaultFilename as-is if provided, otherwise pass the full slash-normalized
+	// path so path-dependent manifests (e.g. nix/sources.json) are identified.
+	result, err := manifests.Parse(parseName, data)
 	if err != nil {
 		return parsedDiffFile{}, err
 	}

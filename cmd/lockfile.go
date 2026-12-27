@@ -47,12 +47,14 @@ func loadDependencies(cmd *cobra.Command, commit, branchName string) ([]database
 }
 
 // parseLockfile reads the dependencies of a lockfile on disk. The file is
-// identified by its base name, so it must keep its standard name. Maven build
+// identified by its path (falling back to its base name inside manifests), so
+// path-dependent lockfiles such as nix/sources.json are recognized. Maven build
 // files may leave versions unresolved; those dependencies are returned
 // separately.
 func parseLockfile(path string) (deps, unresolved []database.Dependency, err error) {
+	identifyPath := filepath.ToSlash(path)
 	name := filepath.Base(path)
-	ecosystem, kind, ok := manifests.Identify(name)
+	ecosystem, kind, ok := manifests.Identify(identifyPath)
 	if !ok {
 		return nil, nil, fmt.Errorf("unrecognized lockfile %s", path)
 	}
@@ -67,7 +69,7 @@ func parseLockfile(path string) (deps, unresolved []database.Dependency, err err
 	if len(data) == 0 {
 		return nil, nil, fmt.Errorf("%s is empty", path)
 	}
-	result, err := manifests.Parse(name, data)
+	result, err := manifests.Parse(identifyPath, data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
