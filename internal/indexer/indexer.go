@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -33,6 +34,19 @@ type Result struct {
 	BranchSnapshots    int
 }
 
+// UnreadableCommitError names the commit that ended a run because Git lists it
+// but the commit or an object it needs cannot be read.
+type UnreadableCommitError struct {
+	SHA string
+	Err error
+}
+
+func (e *UnreadableCommitError) Error() string {
+	return fmt.Sprintf("commit %s: %v", e.SHA, e.Err)
+}
+
+func (e *UnreadableCommitError) Unwrap() error { return e.Err }
+
 type Indexer struct {
 	repo     *git.Repository
 	db       *database.DB
@@ -50,6 +64,8 @@ func New(repo *git.Repository, db *database.DB, opts Options) *Indexer {
 	}
 }
 
+// Run indexes the commits of a branch. When it returns an UnreadableCommitError,
+// the commits before that one are stored and an incremental run continues with it.
 func (idx *Indexer) Run() (*Result, error) {
 	if err := idx.db.CheckSchemaVersion(); err != nil {
 		return nil, err
@@ -141,6 +157,12 @@ func (idx *Indexer) Run() (*Result, error) {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
 
+	// The parent of a shallow clone's oldest commit is absent on purpose.
+	shallow, err := idx.repo.ShallowCommits()
+	if err != nil {
+		return nil, fmt.Errorf("reading shallow commits: %w", err)
+	}
+
 	if !idx.opts.Quiet {
 		idx.progress = progress.New(idx.opts.Output)
 	}
@@ -162,6 +184,13 @@ func (idx *Indexer) Run() (*Result, error) {
 		batchSize = idx.opts.BatchSize
 	}
 
+	// The first commit that cannot be read ends the run. What came before it is
+	// kept, and the branch stays at the last commit analyzed, so the next run
+	// starts with the one that failed.
+	var lastSHA string
+	var readErr *UnreadableCommitError
+
+commits:
 	for batchStart := 0; batchStart < len(commits); batchStart += batchSize {
 		batchEnd := batchStart + batchSize
 		if batchEnd > len(commits) {
@@ -180,13 +209,20 @@ func (idx *Indexer) Run() (*Result, error) {
 
 			commit, err := idx.repo.CommitObject(hash)
 			if err != nil {
-				continue
+				readErr = &UnreadableCommitError{SHA: hash.String(), Err: err}
+				break commits
 			}
 
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
-			if err != nil {
+			if errors.Is(err, plumbing.ErrObjectNotFound) && shallow[hash] {
+				lastSHA = hash.String()
 				continue
 			}
+			if err != nil {
+				readErr = &UnreadableCommitError{SHA: hash.String(), Err: err}
+				break commits
+			}
+			lastSHA = hash.String()
 
 			hasChanges := analysisResult != nil && len(analysisResult.Changes) > 0
 			sha := commit.Hash.String()
@@ -357,8 +393,16 @@ func (idx *Indexer) Run() (*Result, error) {
 		return nil, fmt.Errorf("flushing final batch: %w", err)
 	}
 
-	if len(commits) > 0 {
-		lastSHA := commits[len(commits)-1].String()
+	if readErr != nil && lastSHA == "" && idx.opts.Since != "" {
+		// Nothing was analyzed. Without a checkpoint the next run would start
+		// at the first commit of the branch.
+		since, err := idx.repo.ResolveRevision(idx.opts.Since)
+		if err != nil {
+			return nil, fmt.Errorf("resolving %s: %w", idx.opts.Since, err)
+		}
+		lastSHA = since.String()
+	}
+	if lastSHA != "" {
 		if err := writer.UpdateBranchLastSHA(lastSHA); err != nil {
 			return nil, fmt.Errorf("updating branch last SHA: %w", err)
 		}
@@ -366,6 +410,10 @@ func (idx *Indexer) Run() (*Result, error) {
 
 	if err := idx.db.OptimizeForReads(); err != nil {
 		return nil, fmt.Errorf("optimizing database for reads: %w", err)
+	}
+
+	if readErr != nil {
+		return nil, readErr
 	}
 
 	return result, nil

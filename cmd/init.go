@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime/pprof"
@@ -94,6 +95,10 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 	result, err := idx.Run()
 	if err != nil {
+		var unreadable *indexer.UnreadableCommitError
+		if errors.As(err, &unreadable) {
+			return fmt.Errorf("indexing: %w\nThe commits before it are indexed. When the object can be read again, run 'git pkgs reindex' to continue", err)
+		}
 		return fmt.Errorf("indexing: %w", err)
 	}
 

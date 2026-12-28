@@ -133,6 +133,57 @@ func TestInitReportsUnsupportedExtensionFromLinkedWorktree(t *testing.T) {
 	}
 }
 
+func TestInitStopsAtUnreadableObject(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "package.json", `{"dependencies":{"express":"4.0.1"}}`, "First")
+	addFileAndCommit(t, repoDir, "package.json", `{"dependencies":{"express":"4.0.2"}}`, "Second")
+	revParse := func(rev string) string {
+		gitCmd := exec.Command("git", "rev-parse", rev)
+		gitCmd.Dir = repoDir
+		out, err := gitCmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	blob, commit := revParse("HEAD:package.json"), revParse("HEAD")
+	object := filepath.Join(repoDir, ".git", "objects", blob[:2], blob[2:])
+	hidden := filepath.Join(t.TempDir(), blob)
+	if err := os.Rename(object, hidden); err != nil {
+		t.Fatal(err)
+	}
+	defer chdir(t, repoDir)()
+
+	_, _, err := runCmd(t, "init", "--no-hooks")
+	if err == nil {
+		t.Fatal("init succeeded with a manifest missing")
+	}
+	for _, want := range []string{commit, "package.json", "git pkgs reindex"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
+	}
+	if _, _, err := runCmd(t, "reindex"); err == nil || !strings.Contains(err.Error(), commit) {
+		t.Errorf("reindex with the manifest still missing: error = %v, want one that names %s", err, commit)
+	}
+
+	if err := os.Rename(hidden, object); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "reindex"); err != nil {
+		t.Fatalf("reindex after the manifest is back: %v", err)
+	}
+	stdout, _, err := runCmd(t, "history", "express")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"4.0.1", "4.0.2"} {
+		if strings.Count(stdout, want) == 0 {
+			t.Errorf("history does not mention %s:\n%s", want, stdout)
+		}
+	}
+}
+
 func TestInitCommand(t *testing.T) {
 	t.Run("creates database in .git directory", func(t *testing.T) {
 		repoDir := createTestRepo(t)

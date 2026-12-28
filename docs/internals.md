@@ -109,6 +109,8 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 `git pkgs reindex` picks up where init left off. Each branch stores its `last_analyzed_sha`. Reindex walks from that commit to HEAD, processes new commits, and advances the checkpoint. Git hooks installed during init run reindex automatically after commits and merges.
 
+If Git lists a commit but one of the objects needed to analyze it can't be read, init and reindex stop with an error that names the commit and the path. The commits before it stay indexed and the checkpoint stays before it, so the next reindex tries it again. In a partial clone (`git clone --filter=blob:none`) manifests are missing in this way; `git fetch --refetch --no-filter` downloads them.
+
 ## Schema Upgrades
 
 The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from the Git history. The rebuild reindexes every branch that was tracked, default branch first so it stays the default. Another tracked branch that has since been deleted from the repository is dropped with a warning. The default branch has to exist for the upgrade to run.
