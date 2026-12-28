@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -270,7 +271,7 @@ func (w *BatchWriter) flushPending(
 	snapshots []pendingSnapshot,
 	licenses []pendingManifestLicense,
 ) error {
-	if len(commits) == 0 {
+	if len(commits) == 0 && len(snapshots) == 0 {
 		return nil
 	}
 
@@ -298,6 +299,19 @@ func (w *BatchWriter) flushPending(
 	if err != nil {
 		return fmt.Errorf("getting commit IDs: %w", err)
 	}
+	// The final snapshot can belong to a commit that an earlier batch stored.
+	var flushed []pendingCommit
+	for _, s := range snapshots {
+		if _, ok := commitIDs[s.sha]; !ok {
+			commitIDs[s.sha] = 0
+			flushed = append(flushed, pendingCommit{info: CommitInfo{SHA: s.sha}})
+		}
+	}
+	flushedIDs, err := w.getCommitIDs(tx, flushed)
+	if err != nil {
+		return fmt.Errorf("getting commit IDs of snapshots: %w", err)
+	}
+	maps.Copy(commitIDs, flushedIDs)
 
 	// 4. Batch insert branch_commits
 	if err := w.insertBranchCommits(tx, commitIDs, commits); err != nil {

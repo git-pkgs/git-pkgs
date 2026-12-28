@@ -184,11 +184,9 @@ func (idx *Indexer) Run() (*Result, error) {
 		batchSize = idx.opts.BatchSize
 	}
 
-	// The first commit that cannot be read ends the run. What came before it is
-	// kept, and the branch stays at the last commit analyzed, so the next run
-	// starts with the one that failed.
-	var lastSHA string
+	// The first commit that cannot be read ends the run. What came before it is kept.
 	var readErr *UnreadableCommitError
+	analyzed := 0
 
 commits:
 	for batchStart := 0; batchStart < len(commits); batchStart += batchSize {
@@ -209,20 +207,18 @@ commits:
 
 			commit, err := idx.repo.CommitObject(hash)
 			if err != nil {
-				readErr = &UnreadableCommitError{SHA: hash.String(), Err: err}
+				readErr, analyzed = &UnreadableCommitError{SHA: hash.String(), Err: err}, i
 				break commits
 			}
 
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
 			if errors.Is(err, plumbing.ErrObjectNotFound) && shallow[hash] {
-				lastSHA = hash.String()
 				continue
 			}
 			if err != nil {
-				readErr = &UnreadableCommitError{SHA: hash.String(), Err: err}
+				readErr, analyzed = &UnreadableCommitError{SHA: hash.String(), Err: err}, i
 				break commits
 			}
-			lastSHA = hash.String()
 
 			hasChanges := analysisResult != nil && len(analysisResult.Changes) > 0
 			sha := commit.Hash.String()
@@ -393,18 +389,18 @@ commits:
 		return nil, fmt.Errorf("flushing final batch: %w", err)
 	}
 
-	if readErr != nil && lastSHA == "" && idx.opts.Since != "" {
-		// Nothing was analyzed. Without a checkpoint the next run would start
-		// at the first commit of the branch.
-		since, err := idx.repo.ResolveRevision(idx.opts.Since)
-		if err != nil {
-			return nil, fmt.Errorf("resolving %s: %w", idx.opts.Since, err)
+	if len(commits) > 0 {
+		lastSHA := commits[len(commits)-1].String()
+		if readErr != nil {
+			lastSHA, err = idx.resumePoint(sinceSHA, commits, analyzed)
+			if err != nil {
+				return nil, fmt.Errorf("finding where to resume: %w", err)
+			}
 		}
-		lastSHA = since.String()
-	}
-	if lastSHA != "" {
-		if err := writer.UpdateBranchLastSHA(lastSHA); err != nil {
-			return nil, fmt.Errorf("updating branch last SHA: %w", err)
+		if lastSHA != "" {
+			if err := writer.UpdateBranchLastSHA(lastSHA); err != nil {
+				return nil, fmt.Errorf("updating branch last SHA: %w", err)
+			}
 		}
 	}
 
@@ -417,6 +413,68 @@ commits:
 	}
 
 	return result, nil
+}
+
+// resumePoint returns the checkpoint for a run that started after since and
+// analyzed only the first commits: the last one that contains since and all
+// those before it, or since itself.
+//
+// git rev-list mixes parallel branches by date, so the last commit analyzed can
+// leave out one of another branch. The next run would analyze that one again,
+// but not the later commits its result has to give way to.
+func (idx *Indexer) resumePoint(since string, commits []plumbing.Hash, analyzed int) (string, error) {
+	position := make(map[plumbing.Hash]int, len(commits))
+	for i, hash := range commits {
+		position[hash] = i
+	}
+	none := len(commits)
+
+	point := ""
+	sinceHash := plumbing.ZeroHash
+	sinceChild := 0
+	if since != "" {
+		hash, err := idx.repo.ResolveRevision(since)
+		if err != nil {
+			return "", fmt.Errorf("resolving %s: %w", since, err)
+		}
+		point, sinceHash, sinceChild = hash.String(), *hash, none
+	}
+
+	firstChild := make([]int, analyzed)
+	for i := range firstChild {
+		firstChild[i] = none
+	}
+	lastParent := make([]int, analyzed)
+	for i, hash := range commits[:analyzed] {
+		commit, err := idx.repo.CommitObject(hash)
+		if err != nil {
+			return "", err
+		}
+		for _, parent := range commit.ParentHashes {
+			if parent == sinceHash {
+				sinceChild = min(sinceChild, i)
+			}
+			at, ok := position[parent]
+			if !ok {
+				continue
+			}
+			lastParent[i] = max(lastParent[i], at) // after i if the clocks disagreed
+			if at < analyzed {
+				firstChild[at] = min(firstChild[at], i)
+			}
+		}
+	}
+
+	// The position by which since and all commits so far have a child and their parents.
+	complete := sinceChild
+	for i, hash := range commits[:analyzed] {
+		complete = max(complete, lastParent[i])
+		if complete <= i {
+			point = hash.String()
+		}
+		complete = max(complete, firstChild[i])
+	}
+	return point, nil
 }
 
 func filterSnapshot(snapshot analyzer.Snapshot, filter config.EcosystemFilter) analyzer.Snapshot {

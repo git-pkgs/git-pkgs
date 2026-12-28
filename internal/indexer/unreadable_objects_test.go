@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -107,11 +108,16 @@ func TestRunReportsUnreadableObjects(t *testing.T) {
 
 func runIndexer(t *testing.T, repoDir string, db *database.DB, incremental bool) error {
 	t.Helper()
+	return runIndexerInBatches(t, repoDir, db, incremental, 0)
+}
+
+func runIndexerInBatches(t *testing.T, repoDir string, db *database.DB, incremental bool, batchSize int) error {
+	t.Helper()
 	repo, err := gitpkg.OpenRepository(repoDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = indexer.New(repo, db, indexer.Options{Branch: "main", Quiet: true, Incremental: incremental}).Run()
+	_, err = indexer.New(repo, db, indexer.Options{Branch: "main", Quiet: true, Incremental: incremental, BatchSize: batchSize}).Run()
 	return err
 }
 
@@ -164,88 +170,112 @@ func manifestWith(version string) string {
 	return fmt.Sprintf(`{"name":"demo","dependencies":{"express":%q}}`, version)
 }
 
+// A step commits content to path on a branch. The minute is the committer date,
+// which decides where git rev-list puts the commits of parallel branches.
+type step struct {
+	minute  int
+	branch  string
+	path    string
+	version string // or "merge" with the branch side
+}
+
+func buildHistory(t *testing.T, repoDir string, steps []step) {
+	t.Helper()
+	for i, s := range steps {
+		t.Setenv("GIT_COMMITTER_DATE", fmt.Sprintf("2026-01-01T10:%02d:00Z", s.minute))
+		if i > 0 {
+			gitRun(t, repoDir, "checkout", "-B", s.branch, map[bool]string{true: s.branch, false: "main"}[branchExists(repoDir, s.branch)])
+		}
+		if s.version == "merge" {
+			gitRun(t, repoDir, "merge", "--no-edit", "-X", "ours", "side")
+			continue
+		}
+		addFileAndCommit(t, repoDir, s.path, manifestWith(s.version), fmt.Sprintf("%s %s %s", s.branch, s.path, s.version))
+	}
+	gitRun(t, repoDir, "checkout", "main")
+}
+
+func branchExists(repoDir, branch string) bool {
+	return exec.Command("git", "-C", repoDir, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch).Run() == nil
+}
+
+// Whatever stops the first run, the runs after it end with the index of a run
+// that was not disturbed.
 func TestRunRecoversAfterUnreadableObject(t *testing.T) {
-	linear := func(t *testing.T, repoDir string) {
-		for i := 1; i <= 4; i++ {
-			addFileAndCommit(t, repoDir, "package.json", manifestWith(fmt.Sprintf("4.0.%d", i)), fmt.Sprintf("main %d", i))
-		}
+	const root, web = "package.json", "web/package.json"
+	linear := []step{{1, "main", root, "4.0.1"}, {2, "main", root, "4.0.2"}, {3, "main", web, "4.1.1"}, {4, "main", root, "4.0.4"}}
+	oneAfterTheOther := []step{
+		{1, "main", root, "4.0.1"}, {2, "side", web, "4.1.1"}, {3, "side", web, "4.1.2"},
+		{4, "main", root, "4.0.2"}, {5, "main", root, "4.0.3"}, {6, "main", "", "merge"}, {7, "main", root, "4.0.4"},
 	}
-	// The dates put "side 1" between two commits of main, so it is indexed
-	// before the checkpoint although the checkpoint does not contain it.
-	interleaved := func(t *testing.T, repoDir string) {
-		at := func(minute int) {
-			t.Setenv("GIT_COMMITTER_DATE", fmt.Sprintf("2026-01-01T10:%02d:00Z", minute))
-		}
-		at(1)
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.1"), "main 1")
-		gitRun(t, repoDir, "checkout", "-b", "side")
-		at(2)
-		addFileAndCommit(t, repoDir, "web/package.json", manifestWith("4.1.1"), "side 1")
-		at(4)
-		addFileAndCommit(t, repoDir, "web/package.json", manifestWith("4.1.2"), "side 2")
-		gitRun(t, repoDir, "checkout", "main")
-		at(3)
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.2"), "main 2")
-		at(5)
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.3"), "main 3")
-		at(6)
-		gitRun(t, repoDir, "merge", "--no-edit", "side")
+	interleaved := []step{
+		{1, "main", root, "4.0.1"}, {2, "side", root, "4.0.2"}, {3, "main", root, "4.0.3"},
+		{4, "side", web, "4.1.1"}, {5, "main", "", "merge"}, {6, "main", web, "4.1.2"},
 	}
-	parallel := func(t *testing.T, repoDir string) {
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.1"), "main 1")
-		gitRun(t, repoDir, "checkout", "-b", "side")
-		addFileAndCommit(t, repoDir, "web/package.json", manifestWith("4.1.1"), "side 1")
-		addFileAndCommit(t, repoDir, "web/package.json", manifestWith("4.1.2"), "side 2")
-		gitRun(t, repoDir, "checkout", "main")
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.2"), "main 2")
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.3"), "main 3")
-		gitRun(t, repoDir, "merge", "--no-edit", "side")
-		addFileAndCommit(t, repoDir, "package.json", manifestWith("4.0.4"), "main 4")
+	childBeforeParent := []step{
+		{1, "main", root, "4.0.1"}, {9, "main", root, "4.0.2"}, {3, "side", root, "4.0.3"},
+		{5, "main", web, "4.1.1"}, {6, "main", "", "merge"}, {7, "main", web, "4.1.2"},
+	}
+	childBeforeRoot := []step{
+		{9, "main", root, "4.0.1"}, {3, "side", root, "4.0.3"},
+		{5, "main", web, "4.1.1"}, {6, "main", "", "merge"}, {7, "main", web, "4.1.2"},
 	}
 	for _, tc := range []struct {
-		name   string
-		build  func(*testing.T, string)
-		hidden string
+		name       string
+		steps      []step
+		hidden     string
+		checkpoint string // after the failed runs
 	}{
-		{"first commit", linear, "main~3:package.json"},
-		{"middle commit", linear, "main~1:package.json"},
-		{"last commit", linear, "main:package.json"},
-		{"beside a parallel branch", parallel, "main~2:package.json"},
-		{"inside a parallel branch", parallel, "side:web/package.json"},
-		{"after a commit of a parallel branch", interleaved, "side:web/package.json"},
+		{"first commit", linear, "main~3:" + root, ""},
+		{"middle commit", linear, "main~1:" + web, "main~2"},
+		{"last commit", linear, "main:" + root, "main~1"},
+		{"beside a parallel branch", oneAfterTheOther, "main~2:" + root, "side"},
+		{"inside a parallel branch", oneAfterTheOther, "side:" + web, "side~1"},
+		{"after a merge", oneAfterTheOther, "main:" + root, "main~1"},
+		{"both branches change a file", interleaved, "side:" + web, "side~1"},
+		{"after both branches changed a file", interleaved, "main:" + web, "main~1"},
+		{"clocks that disagree", childBeforeParent, "main~2:" + web, "main~4"},
+		{"a root dated after its child", childBeforeRoot, "main~2:" + web, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repoDir := createTestRepo(t)
-			tc.build(t, repoDir)
+			buildHistory(t, repoDir, tc.steps)
+			t.Logf("order:\n%s", gitOutput(t, repoDir, "log", "--reverse", "--format=%h %p %s", "main"))
+			tip := gitOutput(t, repoDir, "rev-parse", "main")
+			checkpoint := tc.checkpoint
+			if checkpoint != "" {
+				checkpoint = gitOutput(t, repoDir, "rev-parse", checkpoint)
+			}
 
 			whole := createDB(t)
 			if err := runIndexer(t, repoDir, whole, false); err != nil {
 				t.Fatal(err)
 			}
 
-			db := createDB(t)
-			restore := hideObject(t, repoDir, tc.hidden)
-			if err := runIndexer(t, repoDir, db, false); err == nil {
-				t.Fatal("Run succeeded with an object missing")
-			}
-			if err := runIndexer(t, repoDir, db, true); err == nil {
-				t.Fatal("the retry succeeded with the object still missing")
-			}
-			if got := lastAnalyzed(t, db); got == gitOutput(t, repoDir, "rev-parse", "main") {
-				t.Error("the checkpoint is at the tip, past the commit that failed")
-			}
-			restore()
-			if err := runIndexer(t, repoDir, db, true); err != nil {
-				t.Fatal(err)
-			}
-			if got, want := lastAnalyzed(t, db), gitOutput(t, repoDir, "rev-parse", "main"); got != want {
-				t.Errorf("checkpoint after the retry is %s, want the tip %s", got, want)
-			}
-			if got, want := storedChanges(t, db), storedChanges(t, whole); got != want {
-				t.Errorf("history after the retry:\n%s\nwant:\n%s", got, want)
-			}
-			if got, want := lastSnapshot(t, db), lastSnapshot(t, whole); !slices.Equal(got, want) {
-				t.Errorf("snapshot after the retry is %v, want %v", got, want)
+			for _, batchSize := range []int{1, 2, 3, database.DefaultBatchSize} {
+				db := createDB(t)
+				restore := hideObject(t, repoDir, tc.hidden)
+				for _, incremental := range []bool{false, true} {
+					if err := runIndexerInBatches(t, repoDir, db, incremental, batchSize); err == nil {
+						t.Fatalf("batch size %d: Run (incremental %v) succeeded with an object missing", batchSize, incremental)
+					}
+					if got := lastAnalyzed(t, db); got != checkpoint {
+						t.Errorf("batch size %d: checkpoint is %q, want %q (%s)", batchSize, got, checkpoint, tc.checkpoint)
+					}
+				}
+				restore()
+				if err := runIndexerInBatches(t, repoDir, db, true, batchSize); err != nil {
+					t.Fatal(err)
+				}
+				if got := lastAnalyzed(t, db); got != tip {
+					t.Errorf("batch size %d: checkpoint after the retry is %s, want the tip %s", batchSize, got, tip)
+				}
+				if got, want := storedChanges(t, db), storedChanges(t, whole); got != want {
+					t.Errorf("batch size %d: history after the retry:\n%s\nwant:\n%s", batchSize, got, want)
+				}
+				if got, want := lastSnapshot(t, db), lastSnapshot(t, whole); !slices.Equal(got, want) {
+					t.Errorf("batch size %d: snapshot after the retry is %v, want %v", batchSize, got, want)
+				}
 			}
 		})
 	}
@@ -270,6 +300,30 @@ func TestRunIndexesShallowClone(t *testing.T) {
 		if got, want := lastAnalyzed(t, db), gitOutput(t, repoDir, "rev-parse", "main"); got != want {
 			t.Errorf("depth %d: checkpoint is %q, want the tip %s", depth, got, want)
 		}
+	}
+}
+
+func TestCheckpointAdvancesBetweenUnreadableObjects(t *testing.T) {
+	repoDir := createTestRepo(t)
+	for _, version := range []string{"4.0.1", "4.0.2", "4.0.3", "4.0.4"} {
+		addFileAndCommit(t, repoDir, "package.json", manifestWith(version), "Use "+version)
+	}
+	db := createDB(t)
+	restore := hideObject(t, repoDir, "main~2:package.json")
+	hideObject(t, repoDir, "main:package.json")
+
+	if err := runIndexer(t, repoDir, db, false); err == nil {
+		t.Fatal("Run succeeded with two objects missing")
+	}
+	if got, want := lastAnalyzed(t, db), gitOutput(t, repoDir, "rev-parse", "main~3"); got != want {
+		t.Errorf("checkpoint is %s, want main~3 (%s)", got, want)
+	}
+	restore()
+	if err := runIndexer(t, repoDir, db, true); err == nil {
+		t.Fatal("Run succeeded with an object missing")
+	}
+	if got, want := lastAnalyzed(t, db), gitOutput(t, repoDir, "rev-parse", "main~1"); got != want {
+		t.Errorf("checkpoint is %s, want main~1 (%s)", got, want)
 	}
 }
 
