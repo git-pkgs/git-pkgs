@@ -72,7 +72,7 @@ func parseFile(filename, defaultFilename string) (parsedDiffFile, error) {
 	parseName := defaultFilename
 	if name == "" {
 		name = filepath.Base(filename)
-		parseName = manifestParsePath(filename)
+		parseName = filepath.ToSlash(filename)
 	}
 
 	data, err := os.ReadFile(filename)
@@ -83,8 +83,7 @@ func parseFile(filename, defaultFilename string) (parsedDiffFile, error) {
 		return parsedDiffFile{ManifestPath: name}, nil
 	}
 
-	// Pass defaultFilename as-is if provided, otherwise preserve the path for
-	// identification except for sbt DOT files, whose scope comes from the basename.
+	// defaultFilename is passed as-is; any other path is identified by its full slash-normalized form.
 	result, err := manifests.Parse(parseName, data)
 	if err != nil {
 		return parsedDiffFile{}, err

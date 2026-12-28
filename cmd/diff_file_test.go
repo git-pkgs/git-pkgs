@@ -115,7 +115,6 @@ func TestParseFileAndLockfilePreservePathForIdentification(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// parseFile without --filename should recognize .github/workflows/ci.yml via its path.
 	parsed, err := parseFile(wfPath, "")
 	if err != nil {
 		t.Fatalf("parseFile(%q) failed: %v", wfPath, err)
@@ -124,48 +123,8 @@ func TestParseFileAndLockfilePreservePathForIdentification(t *testing.T) {
 		t.Fatalf("expected dependencies from %q, got none", wfPath)
 	}
 
-	// parseLockfile should also pass the path to manifests.Identify (not just filepath.Base).
-	// A bare "ci.yml" is unrecognized, whereas ".github/workflows/ci.yml" is recognized as
-	// github-actions (and then rejected only because it is a manifest, not a lockfile, or parsed).
 	_, _, err = parseLockfile(wfPath)
 	if err != nil && strings.Contains(err.Error(), "unrecognized lockfile") {
 		t.Fatalf("parseLockfile(%q) failed to identify path-dependent file: %v", wfPath, err)
-	}
-}
-
-func TestParseFileAndLockfileSbtDotScopeUsesBasename(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "project-test")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name  string
-		scope string
-	}{
-		{"dependencies-compile.dot", "runtime"},
-		{"dependencies-runtime.dot", "runtime"},
-		{"dependencies-test.dot", "test"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(dir, tc.name)
-			content := `digraph dependencies { "org.example:library:1.0"; }`
-			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			parsed, err := parseFile(path, "")
-			if err != nil {
-				t.Fatalf("parseFile: %v", err)
-			}
-			if len(parsed.Dependencies) != 1 || parsed.Dependencies[0].DependencyType != tc.scope {
-				t.Errorf("parseFile dependencies = %+v, want one %s dependency", parsed.Dependencies, tc.scope)
-			}
-			deps, unresolved, err := parseLockfile(path)
-			if err != nil {
-				t.Fatalf("parseLockfile: %v", err)
-			}
-			if len(deps) != 1 || deps[0].DependencyType != tc.scope || len(unresolved) != 0 {
-				t.Errorf("parseLockfile dependencies = %+v, unresolved = %+v, want one %s dependency", deps, unresolved, tc.scope)
-			}
-		})
 	}
 }
