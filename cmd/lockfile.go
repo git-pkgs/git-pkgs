@@ -69,7 +69,7 @@ func parseLockfile(path string) (deps, unresolved []database.Dependency, err err
 	if len(data) == 0 {
 		return nil, nil, fmt.Errorf("%s is empty", path)
 	}
-	result, err := manifests.Parse(identifyPath, data)
+	result, err := manifests.Parse(manifestParsePath(identifyPath), data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing %s: %w", path, err)
 	}
@@ -98,6 +98,18 @@ func parseLockfile(path string) (deps, unresolved []database.Dependency, err err
 		return nil, nil, fmt.Errorf("%s has no dependencies with resolved versions; pass %s", path, mavenLockfileHint(name))
 	}
 	return deps, unresolved, nil
+}
+
+// manifestParsePath keeps directory context for path-dependent manifests, except
+// sbt dependency DOT files. manifests v0.17.0 matches these by basename but
+// determines their scope by searching the parser input for "-test". Passing
+// the basename avoids treating an unrelated parent directory as a test scope.
+func manifestParsePath(path string) string {
+	name := filepath.Base(path)
+	if strings.HasPrefix(name, "dependencies-") && strings.HasSuffix(name, ".dot") {
+		return name
+	}
+	return filepath.ToSlash(path)
 }
 
 // isUnresolvedMavenVersion reports whether v is not a single version: empty,
