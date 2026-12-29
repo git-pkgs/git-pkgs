@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,6 +313,10 @@ func (w *BatchWriter) flushPending(
 		return fmt.Errorf("getting commit IDs of snapshots: %w", err)
 	}
 	maps.Copy(commitIDs, flushedIDs)
+	snapshots, err = withoutStoredSnapshots(tx, flushedIDs, snapshots)
+	if err != nil {
+		return fmt.Errorf("looking up stored snapshots: %w", err)
+	}
 
 	// 4. Batch insert branch_commits
 	if err := w.insertBranchCommits(tx, commitIDs, commits); err != nil {
@@ -731,6 +736,20 @@ func (w *BatchWriter) insertSnapshots(tx *sql.Tx, commitIDs map[string]int64, no
 	}
 
 	return nil
+}
+
+// withoutStoredSnapshots leaves out the snapshots of those commits that already
+// have one. In an older database it can refer to another row of the same manifest.
+func withoutStoredSnapshots(tx *sql.Tx, commitIDs map[string]int64, pending []pendingSnapshot) ([]pendingSnapshot, error) {
+	stored := make(map[string]bool, len(commitIDs))
+	for sha, id := range commitIDs {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM dependency_snapshots WHERE commit_id = ?)", id).Scan(&exists); err != nil {
+			return nil, err
+		}
+		stored[sha] = exists
+	}
+	return slices.DeleteFunc(pending, func(s pendingSnapshot) bool { return stored[s.sha] }), nil
 }
 
 func (w *BatchWriter) UpdateBranchLastSHA(sha string) error {

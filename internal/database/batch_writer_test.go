@@ -284,3 +284,34 @@ func TestNewWriterReusesStoredManifests(t *testing.T) {
 		t.Errorf("manifests of the changes are %v, want %v", got, want)
 	}
 }
+
+func TestFinalSnapshotOfStoredCommitIsNotStoredTwice(t *testing.T) {
+	manifest := database.ManifestInfo{Path: "go.mod", Ecosystem: "go", Kind: "manifest"}
+	snapshot := database.SnapshotInfo{Name: "example.com/a", Ecosystem: "go", Requirement: "v1.0.0"}
+	first, db := newTestBatchWriter(t)
+	addTestCommitWithChange(first, "aaa111")
+	first.AddSnapshot("aaa111", manifest, snapshot)
+	addTestCommitWithChange(first, "bbb222")
+	if err := first.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// A database from before manifests were looked up can hold the path twice.
+	if _, err := db.Exec("INSERT INTO manifests (path, ecosystem, kind) VALUES ('go.mod', 'go', 'manifest')"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sha := range []string{"aaa111", "bbb222"} {
+		writer := database.NewBatchWriter(db)
+		writer.AddSnapshot(sha, manifest, snapshot)
+		if err := writer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM dependency_snapshots ds JOIN commits c ON c.id = ds.commit_id WHERE c.sha = ?", sha).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Errorf("%s has %d snapshot rows, want 1", sha, count)
+		}
+	}
+}
