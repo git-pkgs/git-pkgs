@@ -184,6 +184,55 @@ func TestInitStopsAtUnreadableObject(t *testing.T) {
 	}
 }
 
+func TestBranchAddStopsAtUnreadableObject(t *testing.T) {
+	repoDir := createTestRepo(t)
+	addFileAndCommit(t, repoDir, "package.json", `{"dependencies":{"express":"4.0.1"}}`, "First")
+	git := func(args ...string) string {
+		t.Helper()
+		gitCmd := exec.Command("git", args...)
+		gitCmd.Dir = repoDir
+		out, err := gitCmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("checkout", "-b", "feature")
+	addFileAndCommit(t, repoDir, "package.json", `{"dependencies":{"express":"4.0.2"}}`, "Second")
+	blob, commit := git("rev-parse", "HEAD:package.json"), git("rev-parse", "HEAD")
+	git("checkout", "main")
+	defer chdir(t, repoDir)()
+	if _, _, err := runCmd(t, "init", "--no-hooks"); err != nil {
+		t.Fatal(err)
+	}
+
+	object := filepath.Join(repoDir, ".git", "objects", blob[:2], blob[2:])
+	hidden := filepath.Join(t.TempDir(), blob)
+	if err := os.Rename(object, hidden); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := runCmd(t, "branch", "add", "feature")
+	if err == nil {
+		t.Fatal("branch add succeeded with a manifest missing")
+	}
+	for _, want := range []string{commit, "package.json", "git pkgs reindex"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %s", err, want)
+		}
+	}
+
+	if err := os.Rename(hidden, object); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runCmd(t, "reindex")
+	if err != nil {
+		t.Fatalf("reindex after the manifest is back: %v", err)
+	}
+	if want := "feature: 1 new commits, 1 with dependency changes"; !strings.Contains(stdout, want) {
+		t.Errorf("reindex printed %q, want %q", stdout, want)
+	}
+}
+
 func TestInitCommand(t *testing.T) {
 	t.Run("creates database in .git directory", func(t *testing.T) {
 		repoDir := createTestRepo(t)

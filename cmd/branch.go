@@ -139,7 +139,7 @@ func runBranchAdd(cmd *cobra.Command, args []string) error {
 
 	result, err := idx.Run()
 	if err != nil {
-		return fmt.Errorf("indexing branch: %w", err)
+		return fmt.Errorf("indexing branch: %w", withReindexHint(err))
 	}
 
 	if !quiet {

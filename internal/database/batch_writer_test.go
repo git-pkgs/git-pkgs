@@ -226,3 +226,61 @@ func TestManifestLicensesAtRef(t *testing.T) {
 		t.Fatalf("third licenses = %+v, want none after removal", third)
 	}
 }
+
+// Each run has a writer of its own, which has to find the manifests that the
+// runs before it stored.
+func TestNewWriterReusesStoredManifests(t *testing.T) {
+	const query = "SELECT m.id FROM dependency_changes dc JOIN manifests m ON m.id = dc.manifest_id WHERE m.path = 'go.mod' ORDER BY dc.id"
+	first, db := newTestBatchWriter(t)
+	flush := func(writer *database.BatchWriter, sha string) {
+		t.Helper()
+		addTestCommitWithChange(writer, sha)
+		if err := writer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nextWriter := func() *database.BatchWriter {
+		t.Helper()
+		branch, err := db.GetBranch("main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := database.NewBatchWriter(db)
+		if err := writer.UseBranch(branch.ID); err != nil {
+			t.Fatal(err)
+		}
+		return writer
+	}
+	usedManifests := func() []int64 {
+		t.Helper()
+		rows, err := db.Query(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	flush(first, "aaa111")
+	flush(nextWriter(), "bbb222")
+	if got, want := usedManifests(), []int64{1, 1}; !slices.Equal(got, want) {
+		t.Errorf("manifests of the changes are %v, want %v", got, want)
+	}
+
+	// A database from before this check can hold the path twice.
+	if _, err := db.Exec("INSERT INTO manifests (path, ecosystem, kind) VALUES ('go.mod', 'go', 'manifest')"); err != nil {
+		t.Fatal(err)
+	}
+	flush(nextWriter(), "ccc333")
+	if got, want := usedManifests(), []int64{1, 1, 2}; !slices.Equal(got, want) {
+		t.Errorf("manifests of the changes are %v, want %v", got, want)
+	}
+}

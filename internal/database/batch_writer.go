@@ -513,7 +513,10 @@ func (w *BatchWriter) ensureManifests(
 		manifests[license.manifest.Path] = license.manifest
 	}
 
-	// Filter out already cached
+	// An earlier run can have stored a path, and the table does not refuse it twice.
+	if err := w.cacheManifestIDs(tx, manifests); err != nil {
+		return err
+	}
 	var toInsert []ManifestInfo
 	for path, m := range manifests {
 		if _, ok := w.manifestCache[path]; !ok {
@@ -542,18 +545,24 @@ func (w *BatchWriter) ensureManifests(
 	if _, err := tx.Exec(sb.String(), args...); err != nil {
 		return err
 	}
+	return w.cacheManifestIDs(tx, manifests)
+}
 
-	// Query all manifest IDs we need
-	paths := make([]any, len(manifests))
-	placeholders := make([]string, len(manifests))
-	i := 0
+// cacheManifestIDs looks up the stored manifests that are not in the cache yet.
+func (w *BatchWriter) cacheManifestIDs(tx *sql.Tx, manifests map[string]ManifestInfo) error {
+	var paths []any
 	for path := range manifests {
-		paths[i] = path
-		placeholders[i] = "?"
-		i++
+		if _, ok := w.manifestCache[path]; !ok {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
 	}
 
-	query := "SELECT path, id FROM manifests WHERE path IN (" + strings.Join(placeholders, ",") + ")"
+	// Older databases can hold a path twice. The last row is the one their
+	// latest snapshots refer to.
+	query := "SELECT path, id FROM manifests WHERE path IN (?" + strings.Repeat(",?", len(paths)-1) + ") ORDER BY id"
 	rows, err := tx.Query(query, paths...)
 	if err != nil {
 		return err

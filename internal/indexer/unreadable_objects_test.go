@@ -166,6 +166,37 @@ func lastSnapshot(t *testing.T, db *database.DB) []string {
 	return slices.Sorted(maps.Keys(snapshot))
 }
 
+// repeatedRows lists the manifests and snapshot rows that are stored more than
+// once. GetLastSnapshot returns a map, which hides them.
+func repeatedRows(t *testing.T, db *database.DB) []string {
+	t.Helper()
+	rows, err := db.Query(`
+		SELECT 'manifest ' || path, COUNT(*) FROM manifests GROUP BY path HAVING COUNT(*) > 1
+		UNION ALL
+		SELECT 'snapshot ' || TRIM(c.message, char(10)) || ': ' || m.path || ' ' || ds.name || ' ' || ds.requirement, COUNT(*)
+		FROM dependency_snapshots ds
+		JOIN commits c ON c.id = ds.commit_id
+		JOIN manifests m ON m.id = ds.manifest_id
+		GROUP BY ds.commit_id, m.path, ds.name, ds.requirement HAVING COUNT(*) > 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var row string
+		var count int
+		if err := rows.Scan(&row, &count); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, fmt.Sprintf("%s (%d times)", row, count))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func manifestWith(version string) string {
 	return fmt.Sprintf(`{"name":"demo","dependencies":{"express":%q}}`, version)
 }
@@ -262,6 +293,9 @@ func TestRunRecoversAfterUnreadableObject(t *testing.T) {
 					if got := lastAnalyzed(t, db); got != checkpoint {
 						t.Errorf("batch size %d: checkpoint is %q, want %q (%s)", batchSize, got, checkpoint, tc.checkpoint)
 					}
+					if got := repeatedRows(t, db); len(got) > 0 {
+						t.Errorf("batch size %d: stored more than once after a failed run (incremental %v): %q", batchSize, incremental, got)
+					}
 				}
 				restore()
 				if err := runIndexerInBatches(t, repoDir, db, true, batchSize); err != nil {
@@ -275,6 +309,9 @@ func TestRunRecoversAfterUnreadableObject(t *testing.T) {
 				}
 				if got, want := lastSnapshot(t, db), lastSnapshot(t, whole); !slices.Equal(got, want) {
 					t.Errorf("batch size %d: snapshot after the retry is %v, want %v", batchSize, got, want)
+				}
+				if got := repeatedRows(t, db); len(got) > 0 {
+					t.Errorf("batch size %d: stored more than once after the retry: %q", batchSize, got)
 				}
 			}
 		})
