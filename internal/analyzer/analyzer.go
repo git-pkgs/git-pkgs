@@ -3,6 +3,7 @@ package analyzer
 import (
 	"bufio"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -325,7 +326,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			continue
 		}
 		deps, err := a.parseManifestInTree(tree, path)
-		if err != nil || deps == nil {
+		if err != nil {
+			return nil, err
+		}
+		if deps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(deps.Ecosystem) {
@@ -334,7 +338,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, deps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		for _, dep := range deps.Dependencies {
 			integrity := dep.Integrity
@@ -380,10 +387,16 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var beforeDeps *manifests.ParseResult
 		if parentTree != nil {
-			beforeDeps, _ = a.parseManifestInTree(parentTree, path)
+			beforeDeps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		afterDeps, err := a.parseManifestInTree(tree, path)
-		if err != nil || afterDeps == nil {
+		if err != nil {
+			return nil, err
+		}
+		if afterDeps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(afterDeps.Ecosystem) {
@@ -397,7 +410,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, afterDeps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		// Build multi-maps by name for change detection, since lockfiles can
 		// contain the same package at multiple versions (e.g. npm hoisting).
@@ -585,7 +601,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var deps *manifests.ParseResult
 		if parentTree != nil {
-			deps, _ = a.parseManifestInTree(parentTree, path)
+			deps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if deps == nil {
 			continue
@@ -661,15 +680,39 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 	return cmp.Or(sameScope, match)
 }
 
+// refusedByGoGit reports whether go-git looks up no file at path in any tree.
+// It refuses control characters and parts such as .git.
+func refusedByGoGit(path string) bool {
+	_, err := (&object.Tree{}).FindEntry(path)
+	return !errors.Is(err, object.ErrEntryNotFound) && !errors.Is(err, object.ErrDirectoryNotFound)
+}
+
+// parseManifestInTree returns nil without an error when tree has no file at
+// path, go-git refuses the path or the file does not parse. An error means Git
+// lists the file but its content cannot be read.
 func (a *Analyzer) parseManifestInTree(tree *object.Tree, path string) (*manifests.ParseResult, error) {
-	file, err := tree.File(path)
+	if refusedByGoGit(path) {
+		return nil, nil
+	}
+	entry, err := tree.FindEntry(path)
+	if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if !entry.Mode.IsFile() {
+		return nil, nil
+	}
+
+	file, err := tree.TreeEntryFile(entry)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	content, err := file.Contents()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	cacheKey := file.Hash.String() + ":" + path
@@ -705,14 +748,20 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 		}
 
 		result, err := a.parseManifestInTree(tree, f.Name)
-		if err != nil || result == nil {
+		if err != nil {
+			return err
+		}
+		if result == nil {
 			return nil
 		}
 		if !a.allowsEcosystem(result.Ecosystem) {
 			return nil
 		}
 
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		if err != nil {
+			return err
+		}
 
 		for _, dep := range result.Dependencies {
 			integrity := dep.Integrity
@@ -750,9 +799,9 @@ type supplementKey struct {
 
 // parseSupplementsInDir reads all supplement files in the same directory as the given path
 // from the tree, and returns a map of name+version to integrity hash.
-func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supplementKey]string {
+func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) (map[supplementKey]string, error) {
 	if tree == nil {
-		return nil
+		return nil, nil
 	}
 
 	hashes := make(map[supplementKey]string)
@@ -764,9 +813,11 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 	} else {
 		var err error
 		targetTree, err = tree.Tree(dir)
+		if errors.Is(err, object.ErrDirectoryNotFound) || errors.Is(err, object.ErrEntryNotFound) {
+			return hashes, nil
+		}
 		if err != nil {
-			// Directory doesn't exist in this tree
-			return hashes
+			return nil, fmt.Errorf("reading %s: %w", dir, err)
 		}
 	}
 
@@ -790,7 +841,10 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 
 		result, err := a.parseManifestInTree(tree, fullPath)
-		if err != nil || result == nil {
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
 			continue
 		}
 
@@ -801,7 +855,7 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 	}
 
-	return hashes
+	return hashes, nil
 }
 
 func readFileInRoot(r *os.Root, name string) ([]byte, error) {

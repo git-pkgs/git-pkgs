@@ -158,6 +158,19 @@ func (r *Repository) ResolveRevision(rev string) (*plumbing.Hash, error) {
 	return &h, nil
 }
 
+// ShallowCommits returns the commits whose parents a shallow clone left out.
+func (r *Repository) ShallowCommits() (map[plumbing.Hash]bool, error) {
+	hashes, err := r.repo.Storer.Shallow()
+	if err != nil {
+		return nil, err
+	}
+	shallow := make(map[plumbing.Hash]bool, len(hashes))
+	for _, hash := range hashes {
+		shallow[hash] = true
+	}
+	return shallow, nil
+}
+
 func (r *Repository) CommitObject(hash plumbing.Hash) (*object.Commit, error) {
 	return r.repo.CommitObject(hash)
 }
