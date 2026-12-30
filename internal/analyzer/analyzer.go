@@ -142,15 +142,19 @@ func (a *Analyzer) PrefetchDiffs(hashes []plumbing.Hash, numWorkers int) {
 	lastSHA := hashes[len(hashes)-1].String()
 	firstSHA := hashes[0].String()
 
-	cmd := exec.Command("git", "log", "-z", "--name-status", "--format=COMMIT:%H", "--reverse", firstSHA+"^.."+lastSHA)
-	cmd.Dir = a.repoPath
-
-	if err := a.prefetchFromCmd(cmd); err != nil {
+	if err := a.prefetchFromCmd(a.logCommand(firstSHA + "^.." + lastSHA)); err != nil {
 		// Fallback for root commits: include first commit
-		cmd = exec.Command("git", "log", "-z", "--name-status", "--format=COMMIT:%H", "--reverse", lastSHA)
-		cmd.Dir = a.repoPath
-		_ = a.prefetchFromCmd(cmd)
+		_ = a.prefetchFromCmd(a.logCommand(lastSHA))
 	}
+}
+
+// logCommand lists the files each commit changed. A rename is listed as a delete
+// and an add, and the user's diff.renames and log.showSignature have no effect.
+func (a *Analyzer) logCommand(revisions string) *exec.Cmd {
+	cmd := exec.Command("git", "log", "-z", "--name-status", "--no-renames", "--no-show-signature",
+		"--format=COMMIT:%H", "--reverse", revisions)
+	cmd.Dir = a.repoPath
+	return cmd
 }
 
 // prefetchFromCmd streams the output of a git log -z --name-status command and
@@ -191,33 +195,16 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 		}
 
 		path := scanner.Text()
-		status := field[0]
-		switch status {
-		case 'A', 'M', 'D':
-			if _, _, ok := manifests.Identify(path); !ok {
-				continue
-			}
-			switch status {
-			case 'A':
-				currentDiff.added = append(currentDiff.added, path)
-			case 'M':
-				currentDiff.modified = append(currentDiff.modified, path)
-			case 'D':
-				currentDiff.deleted = append(currentDiff.deleted, path)
-			}
-
-		case 'R', 'C':
-			if !scanner.Scan() {
-				continue
-			}
-			oldPath, newPath := path, scanner.Text()
-
-			if _, _, ok := manifests.Identify(oldPath); ok {
-				currentDiff.deleted = append(currentDiff.deleted, oldPath)
-			}
-			if _, _, ok := manifests.Identify(newPath); ok {
-				currentDiff.added = append(currentDiff.added, newPath)
-			}
+		if _, _, ok := manifests.Identify(path); !ok {
+			continue
+		}
+		switch field {
+		case "A":
+			currentDiff.added = append(currentDiff.added, path)
+		case "M":
+			currentDiff.modified = append(currentDiff.modified, path)
+		case "D":
+			currentDiff.deleted = append(currentDiff.deleted, path)
 		}
 	}
 
