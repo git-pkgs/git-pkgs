@@ -2,6 +2,7 @@ package analyzer
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -141,19 +142,20 @@ func (a *Analyzer) PrefetchDiffs(hashes []plumbing.Hash, numWorkers int) {
 	lastSHA := hashes[len(hashes)-1].String()
 	firstSHA := hashes[0].String()
 
-	cmd := exec.Command("git", "log", "--name-status", "--format=COMMIT:%H", "--reverse", firstSHA+"^.."+lastSHA)
+	cmd := exec.Command("git", "log", "-z", "--name-status", "--format=COMMIT:%H", "--reverse", firstSHA+"^.."+lastSHA)
 	cmd.Dir = a.repoPath
 
 	if err := a.prefetchFromCmd(cmd); err != nil {
 		// Fallback for root commits: include first commit
-		cmd = exec.Command("git", "log", "--name-status", "--format=COMMIT:%H", "--reverse", lastSHA)
+		cmd = exec.Command("git", "log", "-z", "--name-status", "--format=COMMIT:%H", "--reverse", lastSHA)
 		cmd.Dir = a.repoPath
 		_ = a.prefetchFromCmd(cmd)
 	}
 }
 
-// prefetchFromCmd streams the output of a git log --name-status command and
+// prefetchFromCmd streams the output of a git log -z --name-status command and
 // populates the diff cache. The raw output is never buffered as a single allocation.
+// With -z git separates the fields with NUL and leaves the paths unquoted.
 func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -165,38 +167,33 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	}
 
 	scanner := bufio.NewScanner(stdout)
+	scanner.Split(scanNUL)
 	var currentSHA string
 	var currentDiff *cachedDiff
 
 	for scanner.Scan() {
-		line := scanner.Text()
+		// The first status of a commit follows a newline.
+		field := strings.TrimPrefix(scanner.Text(), "\n")
 
-		if line == "" {
-			continue
-		}
-
-		if strings.HasPrefix(line, "COMMIT:") {
+		if sha, ok := strings.CutPrefix(field, "COMMIT:"); ok {
 			if currentSHA != "" && currentDiff != nil {
 				a.diffMu.Lock()
 				a.diffCache[currentSHA] = currentDiff
 				a.diffMu.Unlock()
 			}
-			currentSHA = line[7:]
+			currentSHA = sha
 			currentDiff = &cachedDiff{}
 			continue
 		}
 
-		if currentDiff == nil || len(line) < 2 {
+		if currentDiff == nil || field == "" || !scanner.Scan() {
 			continue
 		}
 
-		status := line[0]
+		path := scanner.Text()
+		status := field[0]
 		switch status {
 		case 'A', 'M', 'D':
-			if line[1] != '\t' {
-				continue
-			}
-			path := line[2:]
 			if _, _, ok := manifests.Identify(path); !ok {
 				continue
 			}
@@ -210,17 +207,10 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 			}
 
 		case 'R', 'C':
-			firstTab := strings.Index(line, "\t")
-			if firstTab == -1 {
+			if !scanner.Scan() {
 				continue
 			}
-			rest := line[firstTab+1:]
-			secondTab := strings.Index(rest, "\t")
-			if secondTab == -1 {
-				continue
-			}
-			oldPath := rest[:secondTab]
-			newPath := rest[secondTab+1:]
+			oldPath, newPath := path, scanner.Text()
 
 			if _, _, ok := manifests.Identify(oldPath); ok {
 				currentDiff.deleted = append(currentDiff.deleted, oldPath)
@@ -239,6 +229,14 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	}
 
 	return cmd.Wait()
+}
+
+// scanNUL is a bufio.SplitFunc for fields that end with NUL.
+func scanNUL(data []byte, _ bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, 0); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	return 0, nil, nil
 }
 
 func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapshot) (*Result, error) {
