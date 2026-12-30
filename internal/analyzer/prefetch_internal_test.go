@@ -59,7 +59,9 @@ func TestPrefetchDiffsIgnoresGitSettings(t *testing.T) {
 			git("rm", "old/package.json")
 			commit("rename and delete")
 
-			// Git reports on a signature even if it can't verify it.
+			// Git prints what the verifier says about a signature, here the
+			// error of git itself, so the test doesn't need gpg.
+			git("config", "gpg.program", "git")
 			signed := strings.Replace(git("cat-file", "commit", "HEAD"), "\n\n",
 				"\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n", 1)
 			object := filepath.Join(t.TempDir(), "commit")
