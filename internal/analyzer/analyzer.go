@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -328,7 +329,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			return nil, err
 		}
 
-		for _, dep := range deps.Dependencies {
+		for _, dep := range uniqueDependencies(deps.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {
@@ -427,14 +428,8 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			}
 		}
 
-		// Process all dependencies in after, storing each unique name+version
-		seen := make(map[string]bool)
-		for _, dep := range afterDeps.Dependencies {
+		for _, dep := range uniqueDependencies(afterDeps.Dependencies) {
 			nameVersion := dep.Name + "\x00" + dep.Version
-			if seen[nameVersion] {
-				continue
-			}
-			seen[nameVersion] = true
 
 			integrity := dep.Integrity
 			if integrity == "" {
@@ -545,15 +540,9 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 
 		// Check for removed dependencies
-		seenBefore := make(map[string]bool)
 		if beforeDeps != nil {
-			for _, dep := range beforeDeps.Dependencies {
+			for _, dep := range uniqueDependencies(beforeDeps.Dependencies) {
 				nameVersion := dep.Name + "\x00" + dep.Version
-				if seenBefore[nameVersion] {
-					continue
-				}
-				seenBefore[nameVersion] = true
-
 				if !afterByNameVersion[nameVersion] {
 					// This exact name+version is gone
 					if _, stillExists := afterVersions[dep.Name]; !stillExists {
@@ -599,7 +588,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		result.addManifestLicense(path, deps, true)
 
-		for _, dep := range deps.Dependencies {
+		for _, dep := range uniqueDependencies(deps.Dependencies) {
 			result.Changes = append(result.Changes, Change{
 				ManifestPath:      path,
 				Ecosystem:         cmp.Or(dep.Ecosystem, deps.Ecosystem),
@@ -639,6 +628,32 @@ func (r *Result) addManifestLicense(path string, parsed *manifests.ParseResult, 
 		LicenseFile:  parsed.LicenseFile,
 		Removed:      removed,
 	})
+}
+
+// scopeOrder lists the scopes from the widest use to the narrowest. A
+// declaration without a scope may be a runtime one.
+var scopeOrder = []manifests.Scope{
+	manifests.Runtime, "", manifests.Optional, manifests.Build, manifests.Test, manifests.Development,
+}
+
+// uniqueDependencies returns one declaration for each name and version: the
+// one with the widest scope, and the first of those. A lock file lists a
+// version once for every place it is installed in, some of them for
+// development only, but a snapshot has a single row for it.
+func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
+	unique := make([]manifests.Dependency, 0, len(deps))
+	index := make(map[string]int, len(deps))
+	for _, dep := range deps {
+		nameVersion := dep.Name + "\x00" + dep.Version
+		i, seen := index[nameVersion]
+		if !seen {
+			index[nameVersion] = len(unique)
+			unique = append(unique, dep)
+		} else if slices.Index(scopeOrder, dep.Scope) < slices.Index(scopeOrder, unique[i].Scope) {
+			unique[i] = dep
+		}
+	}
+	return unique
 }
 
 // changedDeclaration finds a prior declaration of this version to compare.
@@ -748,7 +763,7 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 			return err
 		}
 
-		for _, dep := range result.Dependencies {
+		for _, dep := range uniqueDependencies(result.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {
@@ -947,7 +962,7 @@ func (a *Analyzer) DependenciesInWorkingDir(root string, includeSubmodules bool)
 		// Look for supplement files in the same directory
 		supHashes := a.parseSupplementsInWorkingDir(osRoot, filepath.Dir(osRel), filepath.Dir(relPath))
 
-		for _, dep := range result.Dependencies {
+		for _, dep := range uniqueDependencies(result.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {

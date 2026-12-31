@@ -1,0 +1,32 @@
+package analyzer
+
+import (
+	"testing"
+
+	"github.com/git-pkgs/manifests"
+)
+
+func TestUniqueDependenciesKeepsTheFirstOfTheWidestScope(t *testing.T) {
+	order := []manifests.Scope{
+		manifests.Runtime, "", manifests.Optional, manifests.Build, manifests.Test, manifests.Development,
+	}
+	for i, wider := range order {
+		for _, narrower := range order[i+1:] {
+			for _, scopes := range [][]manifests.Scope{{wider, narrower, wider}, {narrower, wider, wider}} {
+				var deps []manifests.Dependency
+				for j, scope := range scopes {
+					deps = append(deps, manifests.Dependency{Name: "a", Version: "1", Scope: scope, Integrity: string(rune('0' + j))})
+				}
+				deps = append(deps, manifests.Dependency{Name: "a", Version: "2"}, manifests.Dependency{Name: "b", Version: "1"})
+				want := "0"
+				if scopes[0] != wider {
+					want = "1"
+				}
+				got := uniqueDependencies(deps)
+				if len(got) != 3 || got[0].Scope != wider || got[0].Integrity != want || got[1].Version != "2" || got[2].Name != "b" {
+					t.Errorf("%q: got %+v", scopes, got)
+				}
+			}
+		}
+	}
+}
