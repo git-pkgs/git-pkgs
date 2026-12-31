@@ -42,3 +42,20 @@ func TestVersionsInTwoEcosystemsStaySeparate(t *testing.T) {
 		t.Errorf("the npm package did not change, but it is compared with %+v", got)
 	}
 }
+
+func TestVersionIsDirectIfAnyCopyIs(t *testing.T) {
+	for _, direct := range [][]bool{{true, false}, {false, true}, {false, false}} {
+		for _, scopes := range [][]manifests.Scope{
+			{manifests.Development, manifests.Runtime}, {manifests.Runtime, manifests.Development},
+		} {
+			got := uniqueDependencies([]manifests.Dependency{
+				{Name: "a", Version: "1", Scope: scopes[0], Direct: direct[0]},
+				{Name: "a", Version: "1", Scope: scopes[1], Direct: direct[1]},
+			})
+			want := direct[0] || direct[1]
+			if len(got) != 1 || got[0].Scope != manifests.Runtime || got[0].Direct != want {
+				t.Errorf("copies %v with direct %v: got %+v", scopes, direct, got)
+			}
+		}
+	}
+}

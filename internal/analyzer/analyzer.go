@@ -639,7 +639,8 @@ var scopeOrder = []manifests.Scope{
 // uniqueDependencies returns one declaration for each ecosystem, name and
 // version: the one with the widest scope, and the first of those. A lock file
 // lists a version once for every place it is installed in, some of them for
-// development only, but a snapshot has a single row for it.
+// development only, but a snapshot has a single row for it. The row is direct
+// if any copy is.
 func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
 	unique := make([]manifests.Dependency, 0, len(deps))
 	index := make(map[[3]string]int, len(deps))
@@ -649,9 +650,13 @@ func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
 		if !seen {
 			index[key] = len(unique)
 			unique = append(unique, dep)
-		} else if slices.Index(scopeOrder, dep.Scope) < slices.Index(scopeOrder, unique[i].Scope) {
+			continue
+		}
+		direct := unique[i].Direct || dep.Direct
+		if slices.Index(scopeOrder, dep.Scope) < slices.Index(scopeOrder, unique[i].Scope) {
 			unique[i] = dep
 		}
+		unique[i].Direct = direct
 	}
 	return unique
 }
