@@ -108,16 +108,19 @@ func TestVersionInstalledTwiceHasOneEntryWithTheWidestScope(t *testing.T) {
 	}
 }
 
-// A declaration is compared with all earlier ones of its version, so only a
-// copy in a new and wider scope is a change.
-func TestAnotherCopyOfAVersionIsAChangeOnlyInAWiderScope(t *testing.T) {
+// Copies of a version are one entry, so adding or removing one is a change
+// only when the widest scope is another one afterwards.
+func TestAnotherCopyOfAVersionIsAChangeOnlyWithAnotherWidestScope(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		before, after []string
 		want          string // previous scope -> scope
 	}{
 		{"runtime copy added", []string{"dev"}, []string{"dev", ""}, "development -> runtime"},
-		{"runtime copy removed", []string{"dev", ""}, []string{"dev"}, ""},
+		{"runtime copy removed", []string{"dev", ""}, []string{"dev"}, "runtime -> development"},
+		{"runtime copy removed, other order", []string{"", "dev"}, []string{"dev"}, "runtime -> development"},
+		{"runtime copy removed, two left", []string{"dev", "", "optional"}, []string{"dev", "optional"}, "runtime -> optional"},
+		{"one of two runtime copies removed", []string{"", "dev", ""}, []string{"", "dev"}, ""},
 		{"development copy added", []string{""}, []string{"", "dev"}, ""},
 		{"development copy removed", []string{"", "dev"}, []string{""}, ""},
 		{"other order", []string{"dev", ""}, []string{"", "dev"}, ""},

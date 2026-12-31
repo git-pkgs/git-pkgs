@@ -636,18 +636,18 @@ var scopeOrder = []manifests.Scope{
 	manifests.Runtime, "", manifests.Optional, manifests.Build, manifests.Test, manifests.Development,
 }
 
-// uniqueDependencies returns one declaration for each name and version: the
-// one with the widest scope, and the first of those. A lock file lists a
-// version once for every place it is installed in, some of them for
+// uniqueDependencies returns one declaration for each ecosystem, name and
+// version: the one with the widest scope, and the first of those. A lock file
+// lists a version once for every place it is installed in, some of them for
 // development only, but a snapshot has a single row for it.
 func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
 	unique := make([]manifests.Dependency, 0, len(deps))
-	index := make(map[string]int, len(deps))
+	index := make(map[[3]string]int, len(deps))
 	for _, dep := range deps {
-		nameVersion := dep.Name + "\x00" + dep.Version
-		i, seen := index[nameVersion]
+		key := [3]string{dep.Ecosystem, dep.Name, dep.Version}
+		i, seen := index[key]
 		if !seen {
-			index[nameVersion] = len(unique)
+			index[key] = len(unique)
 			unique = append(unique, dep)
 		} else if slices.Index(scopeOrder, dep.Scope) < slices.Index(scopeOrder, unique[i].Scope) {
 			unique[i] = dep
@@ -658,8 +658,9 @@ func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
 
 // changedDeclaration finds a prior declaration of this version to compare.
 // A package may be declared in multiple scopes: an exact match anywhere in
-// the old declarations means this one did not change. Otherwise, prefer
-// the prior declaration in this scope before considering a scope move.
+// the old declarations means this one did not change, unless a wider one that
+// is gone now was the one listed. Otherwise, prefer the prior declaration in
+// this scope before considering a scope move.
 func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
 	var sameScope, match *manifests.Dependency
 	for i := range versions {
@@ -668,7 +669,7 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 			continue
 		}
 		if old.Source == dep.Source && old.Scope == dep.Scope {
-			return nil
+			return widerDeclaration(versions, dep)
 		}
 		if sameScope == nil && old.Scope == dep.Scope {
 			sameScope = old
@@ -678,6 +679,17 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 		}
 	}
 	return cmp.Or(sameScope, match)
+}
+
+// widerDeclaration returns the declaration that was listed for this version
+// when its scope is wider than that of dep, or nil.
+func widerDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
+	for _, old := range uniqueDependencies(versions) {
+		if old.Ecosystem == dep.Ecosystem && old.Version == dep.Version && old.Scope != dep.Scope {
+			return &old
+		}
+	}
+	return nil
 }
 
 // refusedByGoGit reports whether go-git looks up no file at path in any tree.

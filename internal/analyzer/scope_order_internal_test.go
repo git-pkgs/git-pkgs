@@ -30,3 +30,15 @@ func TestUniqueDependenciesKeepsTheFirstOfTheWidestScope(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionsInTwoEcosystemsStaySeparate(t *testing.T) {
+	deno := manifests.Dependency{Name: "a", Version: "1", Scope: manifests.Runtime, Ecosystem: "deno"}
+	npm := manifests.Dependency{Name: "a", Version: "1", Scope: manifests.Development}
+	both := []manifests.Dependency{deno, npm}
+	if got := uniqueDependencies(both); len(got) != 2 {
+		t.Errorf("want one entry for each ecosystem, got %+v", got)
+	}
+	if got := changedDeclaration(both, npm); got != nil {
+		t.Errorf("the npm package did not change, but it is compared with %+v", got)
+	}
+}
