@@ -3,7 +3,6 @@ package indexer
 import (
 	"fmt"
 	"io"
-	"maps"
 	"os/exec"
 	"strings"
 
@@ -188,11 +187,15 @@ func (idx *Indexer) Run() (*Result, error) {
 				continue
 			}
 
-			if shallow[hash] {
-				// The parents may not be available, so index the whole tree. The
-				// prefetched diff can be empty here, e.g. with log.showRoot=false.
+			isShallow := shallow[hash]
+			prevSnapshotEmpty := len(snapshot) == 0
+			if isShallow {
+				// The parents may not be available, so index the whole tree against
+				// an empty snapshot because the boundary tree is the complete state.
+				// The prefetched diff can be empty here, e.g. with log.showRoot=false.
 				commit.ParentHashes = nil
 				idx.analyzer.DropCachedDiff(hash.String())
+				snapshot = make(analyzer.Snapshot)
 			}
 
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
@@ -232,11 +235,16 @@ func (idx *Indexer) Run() (*Result, error) {
 				}
 			}
 
-			if analysisResult != nil && !hasChanges && !maps.Equal(snapshot, analysisResult.Snapshot) {
-				// A shallow boundary can empty a manifest without a change to
-				// record. Keep the new snapshot, and store it below.
-				snapshot = analysisResult.Snapshot
+			if isShallow && !hasChanges && !prevSnapshotEmpty {
+				// A shallow boundary cleared all dependencies (either by emptying
+				// or deleting manifests). Record the empty snapshot at this commit.
 				lastSHAWithChanges = sha
+				if len(tagsBySHA[sha]) > 0 || len(branchesBySHA[sha]) > 0 {
+					writer.AddEmptySnapshot(sha)
+					idx.logImportantSnapshot(sha, tagsBySHA[sha], branchesBySHA[sha])
+					result.TagSnapshots += len(tagsBySHA[sha])
+					result.BranchSnapshots += len(branchesBySHA[sha])
+				}
 			}
 
 			if hasChanges {
