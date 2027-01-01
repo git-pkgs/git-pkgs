@@ -221,8 +221,10 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 		case changeTypeModified:
 			line = fmt.Sprintf("%s %s", date, Yellow("Updated"))
 			prev := formatPreviousRequirement(g)
-			if prev != "" || req != "" {
+			if prev != "" {
 				line += fmt.Sprintf(" %s -> %s", Dim(prev), req)
+			} else if req != "" {
+				line += fmt.Sprintf(" %s", req)
 			}
 		case changeTypeRemoved:
 			line = fmt.Sprintf("%s %s", date, Red("Removed"))

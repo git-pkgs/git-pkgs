@@ -3,6 +3,7 @@ package analyzer_test
 import (
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,10 +12,21 @@ import (
 
 // lockWithCopies returns a lock file with ms 2.1.3 at the top and one copy of
 // ms 2.0.0 below each package, in the given scopes ("" is a runtime copy).
+// "direct" and "direct dev" put ms 2.0.0 at the top instead.
 func lockWithCopies(flags ...string) string {
+	top := `"": {"name": "app"}, "node_modules/ms": {"version": "2.1.3"}`
+	switch {
+	case slices.Contains(flags, "direct"):
+		top = `"": {"name": "app", "dependencies": {"ms": "2.0.0"}}, "node_modules/ms": {"version": "2.0.0"}`
+	case slices.Contains(flags, "direct dev"):
+		top = `"": {"name": "app", "devDependencies": {"ms": "2.0.0"}}, "node_modules/ms": {"version": "2.0.0", "dev": true}`
+	}
 	var b strings.Builder
-	b.WriteString(`{"name": "app", "lockfileVersion": 3, "packages": {"": {"name": "app"}, "node_modules/ms": {"version": "2.1.3"}`)
+	b.WriteString(`{"name": "app", "lockfileVersion": 3, "packages": {` + top)
 	for i, flag := range flags {
+		if strings.HasPrefix(flag, "direct") {
+			continue
+		}
 		if flag != "" {
 			flag = fmt.Sprintf(`, %q: true`, flag)
 		}
@@ -109,7 +121,8 @@ func TestVersionInstalledTwiceHasOneEntryWithTheWidestScope(t *testing.T) {
 }
 
 // Copies of a version are one entry, so adding or removing one is a change
-// only when the widest scope is another one afterwards.
+// only when the widest scope is another one afterwards, or when the version
+// was direct and is transitive now, or the other way round.
 func TestAnotherCopyOfAVersionIsAChangeOnlyWithAnotherWidestScope(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -124,6 +137,10 @@ func TestAnotherCopyOfAVersionIsAChangeOnlyWithAnotherWidestScope(t *testing.T) 
 		{"development copy added", []string{""}, []string{"", "dev"}, ""},
 		{"development copy removed", []string{"", "dev"}, []string{""}, ""},
 		{"other order", []string{"dev", ""}, []string{"", "dev"}, ""},
+		{"direct to transitive", []string{"direct dev", ""}, []string{""}, " -> runtime"},
+		{"direct to transitive, same scope", []string{"direct", ""}, []string{""}, " -> runtime"},
+		{"transitive to direct", []string{""}, []string{"", "direct dev"}, " -> runtime"},
+		{"still direct", []string{"direct dev", ""}, []string{"direct", "", "dev"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repoDir := createTestRepo(t)
@@ -149,12 +166,17 @@ func TestAnotherCopyOfAVersionIsAChangeOnlyWithAnotherWidestScope(t *testing.T) 
 			}
 			got := ""
 			for _, c := range changes {
-				if c.Name == "ms" {
+				if c.Name == "ms" && c.Requirement == "2.0.0" {
 					got += c.PreviousDependencyType + " -> " + c.DependencyType
 				}
 			}
 			if got != tc.want {
 				t.Errorf("change of ms is %q, want %q", got, tc.want)
+			}
+			direct := slices.ContainsFunc(tc.after, func(flag string) bool { return strings.HasPrefix(flag, "direct") })
+			key := analyzer.SnapshotKey{ManifestPath: "package-lock.json", Name: "ms", Requirement: "2.0.0"}
+			if entry, ok := snapshot[key]; !ok || entry.Direct != direct {
+				t.Errorf("ms is stored as %+v, want direct %v", entry, direct)
 			}
 		})
 	}
