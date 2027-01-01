@@ -54,3 +54,25 @@ func TestGroupHistoryEntriesWithoutSourceChange(t *testing.T) {
 		t.Errorf("version update should combine the constraint and resolved version: %+v", groups)
 	}
 }
+
+func TestGroupHistoryEntriesKeepsTheVersionBumpOfAnotherCopy(t *testing.T) {
+	transitive := database.HistoryEntry{
+		SHA: "abc123", Name: "prettier", ChangeType: changeTypeModified,
+		ManifestKind: manifestKindLockfile, Requirement: "3.6.2",
+	}
+	bump := database.HistoryEntry{
+		SHA: "abc123", Name: "prettier", ChangeType: changeTypeModified,
+		ManifestKind: manifestKindManifest, Requirement: "3.8.1", PreviousRequirement: "3.6.2",
+	}
+	for _, entries := range [][]database.HistoryEntry{{transitive, bump}, {bump, transitive}} {
+		groups := groupHistoryEntries(entries)
+		if len(groups) != 2 {
+			t.Fatalf("got %d history groups, want 2", len(groups))
+		}
+		for i, g := range groups {
+			if formatRequirement(g) != entries[i].Requirement || g.PreviousRequirement != entries[i].PreviousRequirement {
+				t.Errorf("entry %d is printed as %q -> %q", i, g.PreviousRequirement, formatRequirement(g))
+			}
+		}
+	}
+}

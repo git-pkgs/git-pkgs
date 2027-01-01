@@ -133,6 +133,7 @@ func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 		SHA            string
 		Name           string
 		ChangeType     string
+		NewVersion     bool
 		PreviousSource depsource.Source
 		Source         depsource.Source
 	}
@@ -140,7 +141,8 @@ func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 	var order []groupKey
 
 	for _, e := range entries {
-		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType}
+		// Another version of the package can change its scope in the same commit.
+		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType, NewVersion: e.PreviousRequirement != ""}
 		// A version bump can change a lockfile revision without changing the manifest source.
 		if e.ChangeType == changeTypeModified && e.PreviousRequirement == "" && e.Source != e.PreviousSource {
 			key.PreviousSource = e.PreviousSource
