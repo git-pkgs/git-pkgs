@@ -111,7 +111,7 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 If Git lists a commit but one of the objects needed to analyze it can't be read, init and reindex stop with an error that names the commit and the path. The commits before it stay indexed. The checkpoint moves to the last commit that contains everything analyzed so far, so the next reindex tries the commit again. With parallel branches that can be an earlier commit, and reindex then goes over the ones after it once more. In a partial clone (`git clone --filter=blob:none`) manifests are missing in this way; `git fetch --refetch --no-filter` downloads them.
 
-The oldest commit of a shallow clone is the exception. Its parent is missing on purpose, so it is skipped without an error, and a missing manifest in it is not reported.
+The oldest commit of a shallow clone is the exception. Its parent is missing on purpose, so it is indexed as a root commit against its full tree rather than failing on the absent parent.
 
 ## Schema Upgrades
 

@@ -1,7 +1,6 @@
 package indexer
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -156,7 +155,6 @@ func (idx *Indexer) Run() (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
-
 	// The parent of a shallow clone's oldest commit is absent on purpose.
 	shallow, err := idx.repo.ShallowCommits()
 	if err != nil {
@@ -211,10 +209,19 @@ commits:
 				break commits
 			}
 
-			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
-			if errors.Is(err, plumbing.ErrObjectNotFound) && shallow[hash] {
-				continue
+			isShallow := shallow[hash]
+			resetSnapshot := isShallow && i == 0
+			prevSnapshotEmpty := len(snapshot) == 0
+			if isShallow {
+				// A shallow boundary's parents may be absent, so treat it as a root commit.
+				commit.ParentHashes = nil
+				idx.analyzer.DropCachedDiff(hash.String())
+				if resetSnapshot {
+					snapshot = make(analyzer.Snapshot)
+				}
 			}
+
+			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
 			if err != nil {
 				readErr, analyzed = &UnreadableCommitError{SHA: hash.String(), Err: err}, i
 				break commits
@@ -249,6 +256,17 @@ commits:
 						LicenseFile: license.LicenseFile,
 						Removed:     license.Removed,
 					})
+				}
+			}
+
+			if resetSnapshot && !hasChanges && !prevSnapshotEmpty {
+				// A shallow boundary cleared all dependencies. Record the empty snapshot at this commit.
+				writer.AddEmptySnapshot(sha)
+				lastSHAWithChanges = sha
+				if len(tagsBySHA[sha]) > 0 || len(branchesBySHA[sha]) > 0 {
+					idx.logImportantSnapshot(sha, tagsBySHA[sha], branchesBySHA[sha])
+					result.TagSnapshots += len(tagsBySHA[sha])
+					result.BranchSnapshots += len(branchesBySHA[sha])
 				}
 			}
 

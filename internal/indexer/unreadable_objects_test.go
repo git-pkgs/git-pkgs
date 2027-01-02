@@ -318,13 +318,16 @@ func TestRunRecoversAfterUnreadableObject(t *testing.T) {
 	}
 }
 
-// The oldest commit of a shallow clone is passed over, its parent is absent on purpose.
+// The oldest commit of a shallow clone is indexed as a root commit because its parent is absent on purpose.
 func TestRunIndexesShallowClone(t *testing.T) {
 	repoDir := createTestRepo(t)
 	for i := 1; i <= 4; i++ {
 		addFileAndCommit(t, repoDir, "package.json", manifestWith(fmt.Sprintf("4.0.%d", i)), fmt.Sprintf("main %d", i))
 	}
-	for depth, want := range map[int]string{1: "", 2: "main 4: modified express 4.0.4\n"} {
+	for depth, want := range map[int]string{
+		1: "main 4: added express 4.0.4\n",
+		2: "main 3: added express 4.0.3\nmain 4: modified express 4.0.4\n",
+	} {
 		clone := filepath.Join(t.TempDir(), "clone")
 		gitRun(t, repoDir, "clone", fmt.Sprintf("--depth=%d", depth), "file://"+repoDir, clone)
 		db := createDB(t)
