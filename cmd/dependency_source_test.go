@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,24 @@ shared = { git = "https://example.org/shared.git", version = "1" }
 	}
 	if strings.TrimSpace(out) != "[]" {
 		t.Fatalf("spurious modification: %s", out)
+	}
+}
+
+func TestDiff_SameVersionFromAnotherEcosystem(t *testing.T) {
+	dir := createTestRepo(t)
+	addFileAndCommit(t, dir, "package.json", `{"devDependencies": {"@acme/shared": "1.0.0"}}`, "Add npm package")
+	jsr := `{"dependencies": {"alias": "jsr:@acme/shared@1.0.0"}, "devDependencies": {"@acme/shared": "1.0.0"}}`
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(jsr), 0644); err != nil {
+		t.Fatal(err)
+	}
+	defer chdir(t, dir)()
+
+	out, _, err := runCmd(t, "diff", "--by=ecosystem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "+ @acme/shared 1.0.0") || strings.Contains(out, "Removed") {
+		t.Errorf("want only the JSR package as added, got:\n%s", out)
 	}
 }
 

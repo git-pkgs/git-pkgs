@@ -248,6 +248,55 @@ jobs:
 	}
 }
 
+func TestDiff_VersionInstalledTwice(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	lock := `{"name": "app", "lockfileVersion": 3, "packages": {
+  "": {"name": "app"},
+  "node_modules/ms": {"version": "2.1.3"},
+  "node_modules/debug": {"version": "2.6.9", "dev": true},
+  "node_modules/debug/node_modules/ms": {"version": "2.0.0", "dev": true},
+  "node_modules/send": {"version": "0.18.0"},
+  "node_modules/send/node_modules/ms": {"version": "2.0.0"}
+}}`
+	if err := os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0644); err != nil {
+		t.Fatal(err)
+	}
+	run("init")
+	run("config", "user.email", "test@test.com")
+	run("config", "user.name", "Test")
+	run("add", ".")
+	run("commit", "-m", "Add lock file")
+	t.Chdir(dir)
+
+	for _, step := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"init"}, ""},
+		{[]string{"diff"}, "No dependency changes."},
+		{[]string{"list", "--type=runtime"}, "ms 2.0.0"},
+	} {
+		rootCmd := NewRootCmd()
+		rootCmd.SetArgs(step.args)
+		var out bytes.Buffer
+		rootCmd.SetOut(&out)
+		rootCmd.SetErr(&bytes.Buffer{})
+		if err := rootCmd.Execute(); err != nil {
+			t.Fatalf("%v failed: %v", step.args, err)
+		}
+		if !strings.Contains(out.String(), step.want) {
+			t.Errorf("%v: want %q in the output, got:\n%s", step.args, step.want, out.String())
+		}
+	}
+}
+
 func TestDiff_TypeFilter(t *testing.T) {
 	// Create a temp repo
 	dir := t.TempDir()

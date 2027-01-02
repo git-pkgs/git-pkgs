@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
@@ -128,47 +129,46 @@ type groupedEntry struct {
 	LockfileRequirement string // resolved version from lockfile
 }
 
+func (g *groupedEntry) requirementSlot(manifestKind string) *string {
+	if manifestKind == manifestKindLockfile {
+		return &g.LockfileRequirement
+	}
+	return &g.ManifestRequirement
+}
+
 func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 	type groupKey struct {
 		SHA            string
 		Name           string
 		ChangeType     string
+		NewVersion     bool
 		PreviousSource depsource.Source
 		Source         depsource.Source
 	}
-	groups := make(map[groupKey]*groupedEntry)
-	var order []groupKey
+	var result []groupedEntry
+	groups := make(map[groupKey][]int) // indexes into result
 
 	for _, e := range entries {
-		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType}
+		// Another version of the package can change its scope in the same commit.
+		key := groupKey{SHA: e.SHA, Name: e.Name, ChangeType: e.ChangeType, NewVersion: e.PreviousRequirement != ""}
 		// A version bump can change a lockfile revision without changing the manifest source.
 		if e.ChangeType == changeTypeModified && e.PreviousRequirement == "" && e.Source != e.PreviousSource {
 			key.PreviousSource = e.PreviousSource
 			key.Source = e.Source
 		}
-		if g, ok := groups[key]; ok {
-			// Add to existing group
-			if e.ManifestKind == manifestKindLockfile {
-				g.LockfileRequirement = e.Requirement
-			} else {
-				g.ManifestRequirement = e.Requirement
-			}
-		} else {
-			// New group
-			g := &groupedEntry{HistoryEntry: e}
-			if e.ManifestKind == manifestKindLockfile {
-				g.LockfileRequirement = e.Requirement
-			} else {
-				g.ManifestRequirement = e.Requirement
-			}
-			groups[key] = g
-			order = append(order, key)
+		// Two versions of a package can change in the same lockfile, so a slot takes only one requirement.
+		i := slices.IndexFunc(groups[key], func(group int) bool {
+			slot := *result[group].requirementSlot(e.ManifestKind)
+			return slot == "" || slot == e.Requirement
+		})
+		if i >= 0 {
+			*result[groups[key][i]].requirementSlot(e.ManifestKind) = e.Requirement
+			continue
 		}
-	}
-
-	result := make([]groupedEntry, 0, len(order))
-	for _, key := range order {
-		result = append(result, *groups[key])
+		g := groupedEntry{HistoryEntry: e}
+		*g.requirementSlot(e.ManifestKind) = e.Requirement
+		groups[key] = append(groups[key], len(result))
+		result = append(result, g)
 	}
 	return result
 }
@@ -221,8 +221,10 @@ func outputHistoryText(cmd *cobra.Command, entries []database.HistoryEntry, pack
 		case changeTypeModified:
 			line = fmt.Sprintf("%s %s", date, Yellow("Updated"))
 			prev := formatPreviousRequirement(g)
-			if prev != "" || req != "" {
+			if prev != "" {
 				line += fmt.Sprintf(" %s -> %s", Dim(prev), req)
+			} else if req != "" {
+				line += fmt.Sprintf(" %s", req)
 			}
 		case changeTypeRemoved:
 			line = fmt.Sprintf("%s %s", date, Red("Removed"))

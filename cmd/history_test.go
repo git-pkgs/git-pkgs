@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
@@ -52,5 +53,56 @@ func TestGroupHistoryEntriesWithoutSourceChange(t *testing.T) {
 	groups := groupHistoryEntries([]database.HistoryEntry{lockfile, manifest})
 	if len(groups) != 1 || formatRequirement(groups[0]) != "^2.0.0 (2.1.0)" {
 		t.Errorf("version update should combine the constraint and resolved version: %+v", groups)
+	}
+}
+
+func TestGroupHistoryEntriesKeepsTheVersionBumpOfAnotherCopy(t *testing.T) {
+	transitive := database.HistoryEntry{
+		SHA: "abc123", Name: "prettier", ChangeType: changeTypeModified,
+		ManifestKind: manifestKindLockfile, Requirement: "3.6.2",
+	}
+	bump := database.HistoryEntry{
+		SHA: "abc123", Name: "prettier", ChangeType: changeTypeModified,
+		ManifestKind: manifestKindManifest, Requirement: "3.8.1", PreviousRequirement: "3.6.2",
+	}
+	for _, entries := range [][]database.HistoryEntry{{transitive, bump}, {bump, transitive}} {
+		groups := groupHistoryEntries(entries)
+		if len(groups) != 2 {
+			t.Fatalf("got %d history groups, want 2", len(groups))
+		}
+		for i, g := range groups {
+			if formatRequirement(g) != entries[i].Requirement || g.PreviousRequirement != entries[i].PreviousRequirement {
+				t.Errorf("entry %d is printed as %q -> %q", i, g.PreviousRequirement, formatRequirement(g))
+			}
+		}
+	}
+}
+
+func TestGroupHistoryEntriesKeepsEachVersionOfALockfile(t *testing.T) {
+	entry := func(kind, requirement string) database.HistoryEntry {
+		return database.HistoryEntry{
+			SHA: "abc123", Name: "ms", ChangeType: changeTypeModified,
+			ManifestKind: kind, Requirement: requirement,
+		}
+	}
+	older, newer := entry(manifestKindLockfile, "2.0.0"), entry(manifestKindLockfile, "2.1.3")
+	constraint := entry(manifestKindManifest, "^2.0.0")
+	for _, tt := range []struct {
+		entries []database.HistoryEntry
+		want    []string
+	}{
+		{[]database.HistoryEntry{older, newer}, []string{"2.0.0", "2.1.3"}},
+		{[]database.HistoryEntry{newer, older}, []string{"2.1.3", "2.0.0"}},
+		{[]database.HistoryEntry{newer, older, newer, older}, []string{"2.1.3", "2.0.0"}},
+		{[]database.HistoryEntry{constraint, older, newer}, []string{"^2.0.0 (2.0.0)", "2.1.3"}},
+		{[]database.HistoryEntry{newer, older, constraint}, []string{"^2.0.0 (2.1.3)", "2.0.0"}},
+	} {
+		var got []string
+		for _, g := range groupHistoryEntries(tt.entries) {
+			got = append(got, formatRequirement(g))
+		}
+		if !slices.Equal(got, tt.want) {
+			t.Errorf("printed as %q, want %q", got, tt.want)
+		}
 	}
 }

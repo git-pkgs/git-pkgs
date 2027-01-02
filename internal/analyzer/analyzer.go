@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -328,7 +329,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			return nil, err
 		}
 
-		for _, dep := range deps.Dependencies {
+		for _, dep := range uniqueDependencies(deps.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {
@@ -427,14 +428,8 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			}
 		}
 
-		// Process all dependencies in after, storing each unique name+version
-		seen := make(map[string]bool)
-		for _, dep := range afterDeps.Dependencies {
+		for _, dep := range uniqueDependencies(afterDeps.Dependencies) {
 			nameVersion := dep.Name + "\x00" + dep.Version
-			if seen[nameVersion] {
-				continue
-			}
-			seen[nameVersion] = true
 
 			integrity := dep.Integrity
 			if integrity == "" {
@@ -545,15 +540,9 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 
 		// Check for removed dependencies
-		seenBefore := make(map[string]bool)
 		if beforeDeps != nil {
-			for _, dep := range beforeDeps.Dependencies {
+			for _, dep := range uniqueDependencies(beforeDeps.Dependencies) {
 				nameVersion := dep.Name + "\x00" + dep.Version
-				if seenBefore[nameVersion] {
-					continue
-				}
-				seenBefore[nameVersion] = true
-
 				if !afterByNameVersion[nameVersion] {
 					// This exact name+version is gone
 					if _, stillExists := afterVersions[dep.Name]; !stillExists {
@@ -599,7 +588,7 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		result.addManifestLicense(path, deps, true)
 
-		for _, dep := range deps.Dependencies {
+		for _, dep := range uniqueDependencies(deps.Dependencies) {
 			result.Changes = append(result.Changes, Change{
 				ManifestPath:      path,
 				Ecosystem:         cmp.Or(dep.Ecosystem, deps.Ecosystem),
@@ -641,10 +630,38 @@ func (r *Result) addManifestLicense(path string, parsed *manifests.ParseResult, 
 	})
 }
 
+// scopeOrder lists the scopes from the widest use to the narrowest. A
+// declaration without a scope may be a runtime one.
+var scopeOrder = []manifests.Scope{
+	manifests.Runtime, "", manifests.Optional, manifests.Build, manifests.Test, manifests.Development,
+}
+
+// uniqueDependencies keeps the first copy of a version with the widest scope, direct if any copy is.
+func uniqueDependencies(deps []manifests.Dependency) []manifests.Dependency {
+	unique := make([]manifests.Dependency, 0, len(deps))
+	index := make(map[[3]string]int, len(deps))
+	for _, dep := range deps {
+		key := [3]string{dep.Ecosystem, dep.Name, dep.Version}
+		i, seen := index[key]
+		if !seen {
+			index[key] = len(unique)
+			unique = append(unique, dep)
+			continue
+		}
+		direct := unique[i].Direct || dep.Direct
+		if slices.Index(scopeOrder, dep.Scope) < slices.Index(scopeOrder, unique[i].Scope) {
+			unique[i] = dep
+		}
+		unique[i].Direct = direct
+	}
+	return unique
+}
+
 // changedDeclaration finds a prior declaration of this version to compare.
 // A package may be declared in multiple scopes: an exact match anywhere in
-// the old declarations means this one did not change. Otherwise, prefer
-// the prior declaration in this scope before considering a scope move.
+// the old declarations means this one did not change, unless the version was
+// listed with another scope or directness. Otherwise, prefer the prior
+// declaration in this scope before considering a scope move.
 func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
 	var sameScope, match *manifests.Dependency
 	for i := range versions {
@@ -653,7 +670,7 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 			continue
 		}
 		if old.Source == dep.Source && old.Scope == dep.Scope {
-			return nil
+			return relistedDeclaration(versions, dep)
 		}
 		if sameScope == nil && old.Scope == dep.Scope {
 			sameScope = old
@@ -663,6 +680,17 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 		}
 	}
 	return cmp.Or(sameScope, match)
+}
+
+// relistedDeclaration returns the declaration that was listed for this version
+// when its scope or directness is not that of dep, or nil.
+func relistedDeclaration(versions []manifests.Dependency, dep manifests.Dependency) *manifests.Dependency {
+	for _, old := range uniqueDependencies(versions) {
+		if old.Ecosystem == dep.Ecosystem && old.Version == dep.Version && (old.Scope != dep.Scope || old.Direct != dep.Direct) {
+			return &old
+		}
+	}
+	return nil
 }
 
 // refusedByGoGit reports whether go-git looks up no file at path in any tree.
@@ -748,7 +776,7 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 			return err
 		}
 
-		for _, dep := range result.Dependencies {
+		for _, dep := range uniqueDependencies(result.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {
@@ -947,7 +975,7 @@ func (a *Analyzer) DependenciesInWorkingDir(root string, includeSubmodules bool)
 		// Look for supplement files in the same directory
 		supHashes := a.parseSupplementsInWorkingDir(osRoot, filepath.Dir(osRel), filepath.Dir(relPath))
 
-		for _, dep := range result.Dependencies {
+		for _, dep := range uniqueDependencies(result.Dependencies) {
 			integrity := dep.Integrity
 			if integrity == "" {
 				if h, ok := supHashes[supplementKey{dep.Name, dep.Version}]; ok {
