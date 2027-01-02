@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/git-pkgs/git-pkgs/internal/database"
@@ -128,6 +129,13 @@ type groupedEntry struct {
 	LockfileRequirement string // resolved version from lockfile
 }
 
+func (g *groupedEntry) requirementSlot(manifestKind string) *string {
+	if manifestKind == manifestKindLockfile {
+		return &g.LockfileRequirement
+	}
+	return &g.ManifestRequirement
+}
+
 func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 	type groupKey struct {
 		SHA            string
@@ -137,8 +145,8 @@ func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 		PreviousSource depsource.Source
 		Source         depsource.Source
 	}
-	groups := make(map[groupKey]*groupedEntry)
-	var order []groupKey
+	var result []groupedEntry
+	groups := make(map[groupKey][]int) // indexes into result
 
 	for _, e := range entries {
 		// Another version of the package can change its scope in the same commit.
@@ -148,29 +156,19 @@ func groupHistoryEntries(entries []database.HistoryEntry) []groupedEntry {
 			key.PreviousSource = e.PreviousSource
 			key.Source = e.Source
 		}
-		if g, ok := groups[key]; ok {
-			// Add to existing group
-			if e.ManifestKind == manifestKindLockfile {
-				g.LockfileRequirement = e.Requirement
-			} else {
-				g.ManifestRequirement = e.Requirement
-			}
-		} else {
-			// New group
-			g := &groupedEntry{HistoryEntry: e}
-			if e.ManifestKind == manifestKindLockfile {
-				g.LockfileRequirement = e.Requirement
-			} else {
-				g.ManifestRequirement = e.Requirement
-			}
-			groups[key] = g
-			order = append(order, key)
+		// Two versions of a package can change in the same lockfile, so a slot takes only one requirement.
+		i := slices.IndexFunc(groups[key], func(group int) bool {
+			slot := *result[group].requirementSlot(e.ManifestKind)
+			return slot == "" || slot == e.Requirement
+		})
+		if i >= 0 {
+			*result[groups[key][i]].requirementSlot(e.ManifestKind) = e.Requirement
+			continue
 		}
-	}
-
-	result := make([]groupedEntry, 0, len(order))
-	for _, key := range order {
-		result = append(result, *groups[key])
+		g := groupedEntry{HistoryEntry: e}
+		*g.requirementSlot(e.ManifestKind) = e.Requirement
+		groups[key] = append(groups[key], len(result))
+		result = append(result, g)
 	}
 	return result
 }
