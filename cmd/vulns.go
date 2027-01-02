@@ -368,7 +368,7 @@ func runVulnsSync(cmd *cobra.Command, args []string) error {
 	}
 
 	// Get current lockfile dependencies
-	deps, err := db.GetLatestDependencies(branch.ID)
+	deps, err := repo.GetBranchDependencies(db, branch, "")
 	if err != nil {
 		return fmt.Errorf("getting dependencies: %w", err)
 	}

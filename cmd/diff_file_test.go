@@ -102,3 +102,29 @@ func TestDiffFileReportsSourceOnlyChange(t *testing.T) {
 		t.Errorf("unexpected modified entry: %+v", entry)
 	}
 }
+
+func TestParseFileAndLockfilePreservePathForIdentification(t *testing.T) {
+	dir := t.TempDir()
+	wfDir := filepath.Join(dir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wfPath := filepath.Join(wfDir, "ci.yml")
+	content := "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+	if err := os.WriteFile(wfPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed, err := parseFile(wfPath, "")
+	if err != nil {
+		t.Fatalf("parseFile(%q) failed: %v", wfPath, err)
+	}
+	if len(parsed.Dependencies) == 0 {
+		t.Fatalf("expected dependencies from %q, got none", wfPath)
+	}
+
+	_, _, err = parseLockfile(wfPath)
+	if err != nil && strings.Contains(err.Error(), "unrecognized lockfile") {
+		t.Fatalf("parseLockfile(%q) failed to identify path-dependent file: %v", wfPath, err)
+	}
+}

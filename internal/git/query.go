@@ -8,6 +8,9 @@ import (
 	"github.com/git-pkgs/git-pkgs/internal/database"
 )
 
+// firstSchemaWithSource is the first schema that stores dependency sources.
+const firstSchemaWithSource = 19
+
 // GetDependencies returns dependencies at the specified commit, indexing on demand if needed.
 // The database is closed before returning.
 func (r *Repository) GetDependencies(commitRef, branchName string) ([]database.Dependency, error) {
@@ -50,7 +53,6 @@ func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]data
 			_ = db.Close()
 			return nil, nil, fmt.Errorf("reading schema version: %w", err)
 		}
-		const firstSchemaWithSource = 19
 		if version < firstSchemaWithSource {
 			deps, err := r.dependenciesFromGit(sha)
 			if err != nil {
@@ -109,6 +111,42 @@ func (r *Repository) GetDependenciesWithDB(commitRef, branchName string) ([]data
 
 	deps = FilterDependenciesByEcosystemConfig(deps, filter)
 	return deps, db, nil
+}
+
+// GetBranchDependencies returns the dependencies indexed on a branch at sha, or
+// at its latest snapshot if sha is empty. It never indexes new commits.
+func (r *Repository) GetBranchDependencies(db *database.DB, branch *database.BranchInfo, sha string) ([]database.Dependency, error) {
+	version, err := db.SchemaVersion()
+	if err != nil {
+		return nil, fmt.Errorf("reading schema version: %w", err)
+	}
+	if version >= firstSchemaWithSource {
+		if sha == "" {
+			return db.GetLatestDependencies(branch.ID)
+		}
+		return db.GetDependenciesAtRef(sha, branch.ID)
+	}
+
+	if sha == "" {
+		sha, err = db.LatestSnapshotSHA(branch.ID)
+		if err != nil || sha == "" {
+			return nil, err
+		}
+	} else {
+		onBranch, err := db.BranchHasCommit(branch.ID, sha)
+		if err != nil || !onBranch {
+			return nil, err
+		}
+	}
+
+	deps, err := r.dependenciesFromGit(sha)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"reading commit %s on branch %q from Git because database schema version %d has no dependency sources; run 'git pkgs upgrade' to rebuild the database: %w",
+			sha, branch.Name, version, err,
+		)
+	}
+	return deps, nil
 }
 
 // Pre-19 snapshots lack source data. Keep the original database for enrichment.

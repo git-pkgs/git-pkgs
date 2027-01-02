@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime/pprof"
@@ -94,7 +95,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 
 	result, err := idx.Run()
 	if err != nil {
-		return fmt.Errorf("indexing: %w", err)
+		return fmt.Errorf("indexing: %w", withReindexHint(err))
 	}
 
 	if !quiet {
@@ -125,4 +126,13 @@ func runInit(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// withReindexHint says how to go on when a run stopped at a commit that cannot be read.
+func withReindexHint(err error) error {
+	var unreadable *indexer.UnreadableCommitError
+	if !errors.As(err, &unreadable) {
+		return err
+	}
+	return fmt.Errorf("%w\nThe commits before it are indexed. When the object can be read again, run 'git pkgs reindex' to continue", err)
 }

@@ -2,7 +2,9 @@ package analyzer
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -148,19 +150,24 @@ func (a *Analyzer) PrefetchDiffs(hashes []plumbing.Hash, numWorkers int) {
 	lastSHA := hashes[len(hashes)-1].String()
 	firstSHA := hashes[0].String()
 
-	cmd := exec.Command("git", "log", "--name-status", "--format=COMMIT:%H", "--reverse", firstSHA+"^.."+lastSHA)
-	cmd.Dir = a.repoPath
-
-	if err := a.prefetchFromCmd(cmd); err != nil {
+	if err := a.prefetchFromCmd(a.logCommand(firstSHA + "^.." + lastSHA)); err != nil {
 		// Fallback for root commits: include first commit
-		cmd = exec.Command("git", "log", "--name-status", "--format=COMMIT:%H", "--reverse", lastSHA)
-		cmd.Dir = a.repoPath
-		_ = a.prefetchFromCmd(cmd)
+		_ = a.prefetchFromCmd(a.logCommand(lastSHA))
 	}
 }
 
-// prefetchFromCmd streams the output of a git log --name-status command and
+// logCommand lists the files each commit changed. A rename is listed as a delete
+// and an add, and the user's diff.renames and log.showSignature have no effect.
+func (a *Analyzer) logCommand(revisions string) *exec.Cmd {
+	cmd := exec.Command("git", "log", "-z", "--name-status", "--no-renames", "--no-show-signature",
+		"--format=COMMIT:%H", "--reverse", revisions)
+	cmd.Dir = a.repoPath
+	return cmd
+}
+
+// prefetchFromCmd streams the output of a git log -z --name-status command and
 // populates the diff cache. The raw output is never buffered as a single allocation.
+// With -z git separates the fields with NUL and leaves the paths unquoted.
 func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -172,69 +179,40 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	}
 
 	scanner := bufio.NewScanner(stdout)
+	scanner.Split(scanNUL)
 	var currentSHA string
 	var currentDiff *cachedDiff
 
 	for scanner.Scan() {
-		line := scanner.Text()
+		// The first status of a commit follows a newline.
+		field := strings.TrimPrefix(scanner.Text(), "\n")
 
-		if line == "" {
-			continue
-		}
-
-		if strings.HasPrefix(line, "COMMIT:") {
+		if sha, ok := strings.CutPrefix(field, "COMMIT:"); ok {
 			if currentSHA != "" && currentDiff != nil {
 				a.diffMu.Lock()
 				a.diffCache[currentSHA] = currentDiff
 				a.diffMu.Unlock()
 			}
-			currentSHA = line[7:]
+			currentSHA = sha
 			currentDiff = &cachedDiff{}
 			continue
 		}
 
-		if currentDiff == nil || len(line) < 2 {
+		if currentDiff == nil || field == "" || !scanner.Scan() {
 			continue
 		}
 
-		status := line[0]
-		switch status {
-		case 'A', 'M', 'D':
-			if line[1] != '\t' {
-				continue
-			}
-			path := line[2:]
-			if _, _, ok := manifests.Identify(path); !ok {
-				continue
-			}
-			switch status {
-			case 'A':
-				currentDiff.added = append(currentDiff.added, path)
-			case 'M':
-				currentDiff.modified = append(currentDiff.modified, path)
-			case 'D':
-				currentDiff.deleted = append(currentDiff.deleted, path)
-			}
-
-		case 'R', 'C':
-			firstTab := strings.Index(line, "\t")
-			if firstTab == -1 {
-				continue
-			}
-			rest := line[firstTab+1:]
-			secondTab := strings.Index(rest, "\t")
-			if secondTab == -1 {
-				continue
-			}
-			oldPath := rest[:secondTab]
-			newPath := rest[secondTab+1:]
-
-			if _, _, ok := manifests.Identify(oldPath); ok {
-				currentDiff.deleted = append(currentDiff.deleted, oldPath)
-			}
-			if _, _, ok := manifests.Identify(newPath); ok {
-				currentDiff.added = append(currentDiff.added, newPath)
-			}
+		path := scanner.Text()
+		if _, _, ok := manifests.Identify(path); !ok {
+			continue
+		}
+		switch field {
+		case "A":
+			currentDiff.added = append(currentDiff.added, path)
+		case "M":
+			currentDiff.modified = append(currentDiff.modified, path)
+		case "D":
+			currentDiff.deleted = append(currentDiff.deleted, path)
 		}
 	}
 
@@ -246,6 +224,14 @@ func (a *Analyzer) prefetchFromCmd(cmd *exec.Cmd) error {
 	}
 
 	return cmd.Wait()
+}
+
+// scanNUL is a bufio.SplitFunc for fields that end with NUL.
+func scanNUL(data []byte, _ bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, 0); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	return 0, nil, nil
 }
 
 func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapshot) (*Result, error) {
@@ -333,7 +319,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 			continue
 		}
 		deps, err := a.parseManifestInTree(tree, path)
-		if err != nil || deps == nil {
+		if err != nil {
+			return nil, err
+		}
+		if deps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(deps.Ecosystem) {
@@ -342,7 +331,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, deps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		for _, dep := range deps.Dependencies {
 			integrity := dep.Integrity
@@ -388,10 +380,16 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var beforeDeps *manifests.ParseResult
 		if parentTree != nil {
-			beforeDeps, _ = a.parseManifestInTree(parentTree, path)
+			beforeDeps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		afterDeps, err := a.parseManifestInTree(tree, path)
-		if err != nil || afterDeps == nil {
+		if err != nil {
+			return nil, err
+		}
+		if afterDeps == nil {
 			continue
 		}
 		if !a.allowsEcosystem(afterDeps.Ecosystem) {
@@ -405,7 +403,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		result.addManifestLicense(path, afterDeps, false)
 
 		// Merge integrity hashes from supplement files in same directory
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(path))
+		if err != nil {
+			return nil, err
+		}
 
 		// Build multi-maps by name for change detection, since lockfiles can
 		// contain the same package at multiple versions (e.g. npm hoisting).
@@ -593,7 +594,10 @@ func (a *Analyzer) AnalyzeCommit(commit *object.Commit, previousSnapshot Snapsho
 		}
 		var deps *manifests.ParseResult
 		if parentTree != nil {
-			deps, _ = a.parseManifestInTree(parentTree, path)
+			deps, err = a.parseManifestInTree(parentTree, path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if deps == nil {
 			continue
@@ -669,15 +673,39 @@ func changedDeclaration(versions []manifests.Dependency, dep manifests.Dependenc
 	return cmp.Or(sameScope, match)
 }
 
+// refusedByGoGit reports whether go-git looks up no file at path in any tree.
+// It refuses control characters and parts such as .git.
+func refusedByGoGit(path string) bool {
+	_, err := (&object.Tree{}).FindEntry(path)
+	return !errors.Is(err, object.ErrEntryNotFound) && !errors.Is(err, object.ErrDirectoryNotFound)
+}
+
+// parseManifestInTree returns nil without an error when tree has no file at
+// path, go-git refuses the path or the file does not parse. An error means Git
+// lists the file but its content cannot be read.
 func (a *Analyzer) parseManifestInTree(tree *object.Tree, path string) (*manifests.ParseResult, error) {
-	file, err := tree.File(path)
+	if refusedByGoGit(path) {
+		return nil, nil
+	}
+	entry, err := tree.FindEntry(path)
+	if errors.Is(err, object.ErrEntryNotFound) || errors.Is(err, object.ErrDirectoryNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if !entry.Mode.IsFile() {
+		return nil, nil
+	}
+
+	file, err := tree.TreeEntryFile(entry)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	content, err := file.Contents()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	cacheKey := file.Hash.String() + ":" + path
@@ -713,14 +741,20 @@ func (a *Analyzer) DependenciesAtCommit(commit *object.Commit) ([]Change, error)
 		}
 
 		result, err := a.parseManifestInTree(tree, f.Name)
-		if err != nil || result == nil {
+		if err != nil {
+			return err
+		}
+		if result == nil {
 			return nil
 		}
 		if !a.allowsEcosystem(result.Ecosystem) {
 			return nil
 		}
 
-		supHashes := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		supHashes, err := a.parseSupplementsInDir(tree, filepath.Dir(f.Name))
+		if err != nil {
+			return err
+		}
 
 		for _, dep := range result.Dependencies {
 			integrity := dep.Integrity
@@ -758,9 +792,9 @@ type supplementKey struct {
 
 // parseSupplementsInDir reads all supplement files in the same directory as the given path
 // from the tree, and returns a map of name+version to integrity hash.
-func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supplementKey]string {
+func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) (map[supplementKey]string, error) {
 	if tree == nil {
-		return nil
+		return nil, nil
 	}
 
 	hashes := make(map[supplementKey]string)
@@ -772,9 +806,11 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 	} else {
 		var err error
 		targetTree, err = tree.Tree(dir)
+		if errors.Is(err, object.ErrDirectoryNotFound) || errors.Is(err, object.ErrEntryNotFound) {
+			return hashes, nil
+		}
 		if err != nil {
-			// Directory doesn't exist in this tree
-			return hashes
+			return nil, fmt.Errorf("reading %s: %w", dir, err)
 		}
 	}
 
@@ -798,7 +834,10 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 
 		result, err := a.parseManifestInTree(tree, fullPath)
-		if err != nil || result == nil {
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
 			continue
 		}
 
@@ -809,7 +848,7 @@ func (a *Analyzer) parseSupplementsInDir(tree *object.Tree, dir string) map[supp
 		}
 	}
 
-	return hashes
+	return hashes, nil
 }
 
 func readFileInRoot(r *os.Root, name string) ([]byte, error) {

@@ -276,4 +276,4 @@ notes (standalone, keyed on purl + namespace)
 
 ## Schema Versioning
 
-The `schema_info` table stores the current schema version. When git-pkgs updates with schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database.
+The `schema_info` table stores the current schema version. When git-pkgs updates with schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the Git-derived tables and copies `notes` and the enrichment caches over.

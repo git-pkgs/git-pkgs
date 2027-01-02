@@ -124,16 +124,22 @@ func runBranchAdd(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	ecosystemFilter, err := repo.EcosystemFilter()
+	if err != nil {
+		return fmt.Errorf("loading ecosystem config: %w", err)
+	}
+
 	// Index the branch
 	idx := indexer.New(repo, db, indexer.Options{
-		Branch: branchName,
-		Output: cmd.OutOrStdout(),
-		Quiet:  quiet,
+		Branch:          branchName,
+		Output:          cmd.OutOrStdout(),
+		Quiet:           quiet,
+		EcosystemFilter: ecosystemFilter,
 	})
 
 	result, err := idx.Run()
 	if err != nil {
-		return fmt.Errorf("indexing branch: %w", err)
+		return fmt.Errorf("indexing branch: %w", withReindexHint(err))
 	}
 
 	if !quiet {

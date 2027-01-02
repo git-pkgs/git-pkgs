@@ -33,6 +33,19 @@ type Result struct {
 	BranchSnapshots    int
 }
 
+// UnreadableCommitError names the commit that ended a run because Git lists it
+// but the commit or an object it needs cannot be read.
+type UnreadableCommitError struct {
+	SHA string
+	Err error
+}
+
+func (e *UnreadableCommitError) Error() string {
+	return fmt.Sprintf("commit %s: %v", e.SHA, e.Err)
+}
+
+func (e *UnreadableCommitError) Unwrap() error { return e.Err }
+
 type Indexer struct {
 	repo     *git.Repository
 	db       *database.DB
@@ -50,6 +63,8 @@ func New(repo *git.Repository, db *database.DB, opts Options) *Indexer {
 	}
 }
 
+// Run indexes the commits of a branch. When it returns an UnreadableCommitError,
+// the commits before that one are stored and an incremental run continues with it.
 func (idx *Indexer) Run() (*Result, error) {
 	if err := idx.db.CheckSchemaVersion(); err != nil {
 		return nil, err
@@ -140,6 +155,7 @@ func (idx *Indexer) Run() (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collecting commits: %w", err)
 	}
+	// The parent of a shallow clone's oldest commit is absent on purpose.
 	shallow, err := idx.repo.ShallowCommits()
 	if err != nil {
 		return nil, fmt.Errorf("reading shallow commits: %w", err)
@@ -166,6 +182,11 @@ func (idx *Indexer) Run() (*Result, error) {
 		batchSize = idx.opts.BatchSize
 	}
 
+	// The first commit that cannot be read ends the run. What came before it is kept.
+	var readErr *UnreadableCommitError
+	analyzed := 0
+
+commits:
 	for batchStart := 0; batchStart < len(commits); batchStart += batchSize {
 		batchEnd := batchStart + batchSize
 		if batchEnd > len(commits) {
@@ -184,23 +205,26 @@ func (idx *Indexer) Run() (*Result, error) {
 
 			commit, err := idx.repo.CommitObject(hash)
 			if err != nil {
-				continue
+				readErr, analyzed = &UnreadableCommitError{SHA: hash.String(), Err: err}, i
+				break commits
 			}
 
 			isShallow := shallow[hash]
+			resetSnapshot := isShallow && i == 0
 			prevSnapshotEmpty := len(snapshot) == 0
 			if isShallow {
-				// The parents may not be available, so index the whole tree against
-				// an empty snapshot because the boundary tree is the complete state.
-				// The prefetched diff can be empty here, e.g. with log.showRoot=false.
+				// A shallow boundary's parents may be absent, so treat it as a root commit.
 				commit.ParentHashes = nil
 				idx.analyzer.DropCachedDiff(hash.String())
-				snapshot = make(analyzer.Snapshot)
+				if resetSnapshot {
+					snapshot = make(analyzer.Snapshot)
+				}
 			}
 
 			analysisResult, err := idx.analyzer.AnalyzeCommit(commit, snapshot)
 			if err != nil {
-				continue
+				readErr, analyzed = &UnreadableCommitError{SHA: hash.String(), Err: err}, i
+				break commits
 			}
 
 			hasChanges := analysisResult != nil && len(analysisResult.Changes) > 0
@@ -235,12 +259,11 @@ func (idx *Indexer) Run() (*Result, error) {
 				}
 			}
 
-			if isShallow && !hasChanges && !prevSnapshotEmpty {
-				// A shallow boundary cleared all dependencies (either by emptying
-				// or deleting manifests). Record the empty snapshot at this commit.
+			if resetSnapshot && !hasChanges && !prevSnapshotEmpty {
+				// A shallow boundary cleared all dependencies. Record the empty snapshot at this commit.
+				writer.AddEmptySnapshot(sha)
 				lastSHAWithChanges = sha
 				if len(tagsBySHA[sha]) > 0 || len(branchesBySHA[sha]) > 0 {
-					writer.AddEmptySnapshot(sha)
 					idx.logImportantSnapshot(sha, tagsBySHA[sha], branchesBySHA[sha])
 					result.TagSnapshots += len(tagsBySHA[sha])
 					result.BranchSnapshots += len(branchesBySHA[sha])
@@ -386,8 +409,16 @@ func (idx *Indexer) Run() (*Result, error) {
 
 	if len(commits) > 0 {
 		lastSHA := commits[len(commits)-1].String()
-		if err := writer.UpdateBranchLastSHA(lastSHA); err != nil {
-			return nil, fmt.Errorf("updating branch last SHA: %w", err)
+		if readErr != nil {
+			lastSHA, err = idx.resumePoint(sinceSHA, commits, analyzed)
+			if err != nil {
+				return nil, fmt.Errorf("finding where to resume: %w", err)
+			}
+		}
+		if lastSHA != "" {
+			if err := writer.UpdateBranchLastSHA(lastSHA); err != nil {
+				return nil, fmt.Errorf("updating branch last SHA: %w", err)
+			}
 		}
 	}
 
@@ -395,7 +426,73 @@ func (idx *Indexer) Run() (*Result, error) {
 		return nil, fmt.Errorf("optimizing database for reads: %w", err)
 	}
 
+	if readErr != nil {
+		return nil, readErr
+	}
+
 	return result, nil
+}
+
+// resumePoint returns the checkpoint for a run that started after since and
+// analyzed only the first commits: the last one that contains since and all
+// those before it, or since itself.
+//
+// git rev-list mixes parallel branches by date, so the last commit analyzed can
+// leave out one of another branch. The next run would analyze that one again,
+// but not the later commits its result has to give way to.
+func (idx *Indexer) resumePoint(since string, commits []plumbing.Hash, analyzed int) (string, error) {
+	position := make(map[plumbing.Hash]int, len(commits))
+	for i, hash := range commits {
+		position[hash] = i
+	}
+	none := len(commits)
+
+	point := ""
+	sinceHash := plumbing.ZeroHash
+	sinceChild := 0
+	if since != "" {
+		hash, err := idx.repo.ResolveRevision(since)
+		if err != nil {
+			return "", fmt.Errorf("resolving %s: %w", since, err)
+		}
+		point, sinceHash, sinceChild = hash.String(), *hash, none
+	}
+
+	firstChild := make([]int, analyzed)
+	for i := range firstChild {
+		firstChild[i] = none
+	}
+	lastParent := make([]int, analyzed)
+	for i, hash := range commits[:analyzed] {
+		commit, err := idx.repo.CommitObject(hash)
+		if err != nil {
+			return "", err
+		}
+		for _, parent := range commit.ParentHashes {
+			if parent == sinceHash {
+				sinceChild = min(sinceChild, i)
+			}
+			at, ok := position[parent]
+			if !ok {
+				continue
+			}
+			lastParent[i] = max(lastParent[i], at) // after i if the clocks disagreed
+			if at < analyzed {
+				firstChild[at] = min(firstChild[at], i)
+			}
+		}
+	}
+
+	// The position by which since and all commits so far have a child and their parents.
+	complete := sinceChild
+	for i, hash := range commits[:analyzed] {
+		complete = max(complete, lastParent[i])
+		if complete <= i {
+			point = hash.String()
+		}
+		complete = max(complete, firstChild[i])
+	}
+	return point, nil
 }
 
 func filterSnapshot(snapshot analyzer.Snapshot, filter config.EcosystemFilter) analyzer.Snapshot {
@@ -441,7 +538,9 @@ func (idx *Indexer) collectCommits(branch string, sinceSHA string) ([]plumbing.H
 		revRange = branch
 	}
 
-	cmd := exec.Command("git", "rev-list", "--reverse", revRange)
+	// The trailing "--" keeps a branch that shares its name with a file or
+	// directory in the working tree from being ambiguous.
+	cmd := exec.Command("git", "rev-list", "--reverse", revRange, "--")
 	cmd.Dir = idx.repo.WorkDir()
 
 	output, err := cmd.Output()

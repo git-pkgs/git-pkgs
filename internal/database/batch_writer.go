@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -270,7 +272,7 @@ func (w *BatchWriter) flushPending(
 	snapshots []pendingSnapshot,
 	licenses []pendingManifestLicense,
 ) error {
-	if len(commits) == 0 {
+	if len(commits) == 0 && len(snapshots) == 0 {
 		return nil
 	}
 
@@ -297,6 +299,23 @@ func (w *BatchWriter) flushPending(
 	commitIDs, err := w.getCommitIDs(tx, commits)
 	if err != nil {
 		return fmt.Errorf("getting commit IDs: %w", err)
+	}
+	// The final snapshot can belong to a commit that an earlier batch stored.
+	var flushed []pendingCommit
+	for _, s := range snapshots {
+		if _, ok := commitIDs[s.sha]; !ok {
+			commitIDs[s.sha] = 0
+			flushed = append(flushed, pendingCommit{info: CommitInfo{SHA: s.sha}})
+		}
+	}
+	flushedIDs, err := w.getCommitIDs(tx, flushed)
+	if err != nil {
+		return fmt.Errorf("getting commit IDs of snapshots: %w", err)
+	}
+	maps.Copy(commitIDs, flushedIDs)
+	snapshots, err = withoutStoredSnapshots(tx, flushedIDs, snapshots)
+	if err != nil {
+		return fmt.Errorf("looking up stored snapshots: %w", err)
 	}
 
 	// 4. Batch insert branch_commits
@@ -499,7 +518,10 @@ func (w *BatchWriter) ensureManifests(
 		manifests[license.manifest.Path] = license.manifest
 	}
 
-	// Filter out already cached
+	// An earlier run can have stored a path, and the table does not refuse it twice.
+	if err := w.cacheManifestIDs(tx, manifests); err != nil {
+		return err
+	}
 	var toInsert []ManifestInfo
 	for path, m := range manifests {
 		if _, ok := w.manifestCache[path]; !ok {
@@ -528,18 +550,24 @@ func (w *BatchWriter) ensureManifests(
 	if _, err := tx.Exec(sb.String(), args...); err != nil {
 		return err
 	}
+	return w.cacheManifestIDs(tx, manifests)
+}
 
-	// Query all manifest IDs we need
-	paths := make([]any, len(manifests))
-	placeholders := make([]string, len(manifests))
-	i := 0
+// cacheManifestIDs looks up the stored manifests that are not in the cache yet.
+func (w *BatchWriter) cacheManifestIDs(tx *sql.Tx, manifests map[string]ManifestInfo) error {
+	var paths []any
 	for path := range manifests {
-		paths[i] = path
-		placeholders[i] = "?"
-		i++
+		if _, ok := w.manifestCache[path]; !ok {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
 	}
 
-	query := "SELECT path, id FROM manifests WHERE path IN (" + strings.Join(placeholders, ",") + ")"
+	// Older databases can hold a path twice. The last row is the one their
+	// latest snapshots refer to.
+	query := "SELECT path, id FROM manifests WHERE path IN (?" + strings.Repeat(",?", len(paths)-1) + ") ORDER BY id"
 	rows, err := tx.Query(query, paths...)
 	if err != nil {
 		return err
@@ -708,6 +736,20 @@ func (w *BatchWriter) insertSnapshots(tx *sql.Tx, commitIDs map[string]int64, no
 	}
 
 	return nil
+}
+
+// withoutStoredSnapshots leaves out the snapshots of those commits that already
+// have one. In an older database it can refer to another row of the same manifest.
+func withoutStoredSnapshots(tx *sql.Tx, commitIDs map[string]int64, pending []pendingSnapshot) ([]pendingSnapshot, error) {
+	stored := make(map[string]bool, len(commitIDs))
+	for sha, id := range commitIDs {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM dependency_snapshots WHERE commit_id = ?)", id).Scan(&exists); err != nil {
+			return nil, err
+		}
+		stored[sha] = exists
+	}
+	return slices.DeleteFunc(pending, func(s pendingSnapshot) bool { return stored[s.sha] }), nil
 }
 
 func (w *BatchWriter) UpdateBranchLastSHA(sha string) error {

@@ -109,9 +109,17 @@ The `BatchWriter` in `internal/database` buffers records and flushes them in tra
 
 `git pkgs reindex` picks up where init left off. Each branch stores its `last_analyzed_sha`. Reindex walks from that commit to HEAD, processes new commits, and advances the checkpoint. Git hooks installed during init run reindex automatically after commits and merges.
 
+If Git lists a commit but one of the objects needed to analyze it can't be read, init and reindex stop with an error that names the commit and the path. The commits before it stay indexed. The checkpoint moves to the last commit that contains everything analyzed so far, so the next reindex tries the commit again. With parallel branches that can be an earlier commit, and reindex then goes over the ones after it once more. In a partial clone (`git clone --filter=blob:none`) manifests are missing in this way; `git fetch --refetch --no-filter` downloads them.
+
+The oldest commit of a shallow clone is the exception. Its parent is missing on purpose, so it is indexed as a root commit against its full tree rather than failing on the absent parent.
+
 ## Schema Upgrades
 
-The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from scratch.
+The database stores its schema version in the `schema_info` table. When git-pkgs updates and the schema changes, commands detect the mismatch and prompt you to run `git pkgs upgrade`, which rebuilds the database from the Git history. The rebuild reindexes every branch that was tracked, default branch first so it stays the default. Another tracked branch that has since been deleted from the repository is dropped with a warning. The default branch has to exist for the upgrade to run.
+
+Notes and the enrichment caches (`packages`, `versions`, `version_lists`, `vulnerabilities` and `vulnerability_packages`) can't be rebuilt from Git, so they are copied from the existing database once indexing has finished. Only the columns that both schemas have are copied. A cache column that is new in the schema starts empty and is filled the next time a command needs it.
+
+The rebuild is written to a separate file beside the database, `.git/pkgs.sqlite3.upgrade-*`, with a name of its own for each run, and it replaces the database once indexing has finished. If the upgrade fails or is interrupted, the existing database is left as it was and the upgrade can be run again.
 
 ## Point-in-Time Reconstruction
 
